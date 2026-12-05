@@ -3,6 +3,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
+const { parseKeyInfo, rootCaKeyWarning, leafKeyWarning } = require("./keys");
 const {
   getCertsRoot,
   getStorePath,
@@ -645,6 +646,13 @@ function parseFingerprint(text) {
   return match ? match[1].toUpperCase() : "";
 }
 
+const NIST_CURVE_NAMES = {
+  prime256v1: "P-256",
+  secp256r1: "P-256",
+  secp384r1: "P-384",
+  secp521r1: "P-521",
+};
+
 function keyDescription(algorithm, bits, curve) {
   let name = algorithm || "Unknown";
   if (/ecPublicKey/i.test(algorithm)) {
@@ -657,7 +665,8 @@ function keyDescription(algorithm, bits, curve) {
     name = "Ed25519";
   }
   const size = bits ? `${bits}-bit ` : "";
-  const curveText = curve ? ` (${curve})` : "";
+  const nist = NIST_CURVE_NAMES[curve];
+  const curveText = curve ? ` (${nist ? `${nist}, ${curve}` : curve})` : "";
   return `${size}${name}${curveText}`.trim();
 }
 
@@ -687,6 +696,8 @@ function describeCertificateBuffer(buffer) {
   const bitsMatch = text.match(/Public-Key:\s*\((\d+)\s*bit\)/i) || text.match(/RSA Public-Key:\s*\((\d+)\s*bit\)/i);
   const bits = bitsMatch ? Number(bitsMatch[1]) : null;
   const curve = (text.match(/ASN1 OID:\s*(.+)$/m) || [])[1]?.trim() || "";
+  const signatureAlgorithm =
+    (text.match(/^\s*Signature Algorithm:\s*(.+)$/m) || [])[1]?.trim() || "";
   const subjectAltName = extensionValue(text, "X509v3 Subject Alternative Name:");
   const basicConstraints = extensionValue(text, "X509v3 Basic Constraints:");
   const keyUsage = extensionValue(text, "X509v3 Key Usage:");
@@ -710,6 +721,10 @@ function describeCertificateBuffer(buffer) {
       curve: curve || null,
       summary: keyDescription(algorithm, bits, curve),
     },
+    signatureAlgorithm,
+    keyWarning: /CA:TRUE/i.test(basicConstraints)
+      ? rootCaKeyWarning(parseKeyInfo(text))
+      : leafKeyWarning(parseKeyInfo(text)),
     subjectAltName,
     basicConstraints,
     keyUsage,
@@ -838,6 +853,8 @@ function inspectMaterial(projectRoot, storeName, certName = null) {
       serial: "",
       fingerprints: { sha256: metadata.fingerprint || "", sha1: "" },
       key: { algorithm: "", bits: null, curve: null, summary: "" },
+      signatureAlgorithm: "",
+      keyWarning: "",
       subjectAltName: metadata.subjectAltName || "",
       basicConstraints: "",
       keyUsage: "",

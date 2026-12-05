@@ -16,7 +16,7 @@ fi
 
 mkdir -p "${UI_SSL_DIR}"
 
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${KEY_FILE}"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1 -out "${KEY_FILE}"
 chmod 600 "${KEY_FILE}"
 
 cat > "${EXT_FILE}" <<EOF
@@ -40,7 +40,7 @@ EOF
 
 openssl req -x509 -new -nodes \
   -key "${KEY_FILE}" \
-  -sha256 \
+  -sha384 \
   -days 825 \
   -out "${CERT_FILE}" \
   -subj "/C=US/ST=Local/L=Local/O=SSL Gen UI/OU=Web Interface/CN=localhost" \

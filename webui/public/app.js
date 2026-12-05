@@ -82,15 +82,37 @@ const fieldMeta = {
     help: "Optional comma-separated IP addresses.",
   },
   CERT_VALIDITY_DAYS: { label: "Validity Days", type: "number" },
+  ROOT_CA_KEY_TYPE: {
+    label: "Root CA Key Type",
+    type: "select",
+    options: ["ec", "rsa"],
+    help: "Only used when a new Root CA is created. An existing Root CA keeps its key.",
+  },
+  ROOT_CA_KEY_SIZE: {
+    label: "Root CA Key Size",
+    type: "select",
+    help: "Saved as ROOT_CA_KEY_SIZE. P-384 or RSA 3072 and up is recommended for a CA.",
+  },
   KEY_TYPE: {
-    label: "Key Type",
+    label: "Certificate Key Type",
     type: "select",
     options: ["ec", "rsa"],
   },
   KEY_SIZE: {
-    label: "Key Size",
+    label: "Certificate Key Size",
     type: "select",
-    help: "Saved as KEY_SIZE. Used for this certificate and for a new Root CA.",
+    help: "Saved as KEY_SIZE. Used for the certificate key.",
+  },
+  SIGNATURE_DIGEST: {
+    label: "Signature Digest",
+    type: "select",
+    options: [
+      { value: "auto", label: "Auto (matches the Root CA key)" },
+      { value: "sha256", label: "SHA-256" },
+      { value: "sha384", label: "SHA-384" },
+      { value: "sha512", label: "SHA-512" },
+    ],
+    help: "Auto uses SHA-256 for P-256, SHA-384 for P-384, SHA-512 for P-521, and SHA-384 for RSA 3072 and up.",
   },
   FORCE_REGENERATE: {
     label: "Force Regenerate",
@@ -220,63 +242,148 @@ function formatSubject(subject = "") {
   return subject.replace(/^subject=/, "").trim() || "Unknown";
 }
 
-const KEY_SIZE_OPTIONS = {
-  ec: [
-    { value: "256", label: "P-256 (prime256v1)" },
-    { value: "384", label: "P-384 (secp384r1)" },
-    { value: "521", label: "P-521 (secp521r1)" },
-  ],
-  rsa: [
-    { value: "2048", label: "2048" },
-    { value: "3072", label: "3072" },
-    { value: "4096", label: "4096" },
-  ],
+// Which fields hold the key type and size for each role.
+const KEY_ROLES = {
+  ca: { type: "ROOT_CA_KEY_TYPE", size: "ROOT_CA_KEY_SIZE" },
+  cert: { type: "KEY_TYPE", size: "KEY_SIZE" },
 };
+
+const KEY_SIZE_OPTIONS = {
+  ca: {
+    ec: [
+      { value: "256", label: "P-256 (prime256v1) · not recommended for CAs" },
+      { value: "384", label: "P-384 (secp384r1) · recommended" },
+      { value: "521", label: "P-521 (secp521r1) · limited browser support" },
+    ],
+    rsa: [
+      { value: "2048", label: "2048 · legacy" },
+      { value: "3072", label: "3072 · recommended" },
+      { value: "4096", label: "4096" },
+    ],
+  },
+  cert: {
+    ec: [
+      { value: "256", label: "P-256 (prime256v1) · widely compatible" },
+      { value: "384", label: "P-384 (secp384r1) · recommended" },
+      { value: "521", label: "P-521 (secp521r1) · not accepted by Chrome" },
+    ],
+    rsa: [
+      { value: "2048", label: "2048 · legacy" },
+      { value: "3072", label: "3072 · recommended" },
+      { value: "4096", label: "4096" },
+    ],
+  },
+};
+
+const CHROME_P256_NOTE =
+  "Chrome will distrust CA certificates with P-256 keys that chain to public roots from 2027-03-15. " +
+  "Private roots you install yourself are not affected, but P-384 is recommended for a new Root CA.";
 
 function keyTypeOf(value) {
   return value === "rsa" ? "rsa" : "ec";
 }
 
-function keySizeChoices(keyType) {
-  return KEY_SIZE_OPTIONS[keyTypeOf(keyType)];
+function roleOfSizeKey(key) {
+  return key === "ROOT_CA_KEY_SIZE" ? "ca" : "cert";
+}
+
+function keySizeChoices(keyType, role = "cert") {
+  return KEY_SIZE_OPTIONS[role][keyTypeOf(keyType)];
 }
 
 function defaultKeySize(keyType) {
-  return keyTypeOf(keyType) === "rsa" ? "2048" : "256";
+  return keyTypeOf(keyType) === "rsa" ? "3072" : "384";
 }
 
-function resolvedKeySize(keyType, value) {
-  const choices = keySizeChoices(keyType);
+function resolvedKeySize(keyType, value, role = "cert") {
+  const choices = keySizeChoices(keyType, role);
   const raw = String(value ?? "");
   return choices.some((option) => option.value === raw) ? raw : defaultKeySize(keyType);
 }
 
-function keySizeSummary(keyType, value) {
+function keySizeSummary(keyType, value, role = "cert") {
   const type = keyTypeOf(keyType);
-  const size = resolvedKeySize(type, value);
+  const size = resolvedKeySize(type, value, role);
   if (type === "rsa") {
-    return `${size}-bit`;
+    return `RSA ${size}`;
   }
-  const choice = keySizeChoices(type).find((option) => option.value === size);
-  return choice ? choice.label.split(" ")[0] : `P-${size}`;
+  return `P-${size}`;
 }
 
-function syncKeySizeField(form) {
-  const typeField = form?.elements?.namedItem("KEY_TYPE");
-  const sizeField = form?.elements?.namedItem("KEY_SIZE");
-  if (!typeField || !sizeField) {
-    return;
+// Re-render the size dropdown of one role to match its key type.
+function syncKeySizeField(form, role) {
+  const roles = role ? [role] : Object.keys(KEY_ROLES);
+  for (const name of roles) {
+    const typeField = form?.elements?.namedItem(KEY_ROLES[name].type);
+    const sizeField = form?.elements?.namedItem(KEY_ROLES[name].size);
+    if (!typeField || !sizeField) {
+      continue;
+    }
+
+    const choices = keySizeChoices(typeField.value, name);
+    const selected = resolvedKeySize(typeField.value, sizeField.value, name);
+    sizeField.innerHTML = choices
+      .map(
+        (option) =>
+          `<option value="${escapeHtml(option.value)}"${option.value === selected ? " selected" : ""}>${escapeHtml(option.label)}</option>`,
+      )
+      .join("");
+    sizeField.value = selected;
+  }
+}
+
+// Plain-language note under the key fields for the current selection. When the Root CA
+// already exists, its real key is described because the Root CA settings are then ignored.
+function keyNotes(values) {
+  const notes = { ca: { text: "", level: "" }, cert: { text: "", level: "" } };
+
+  const store = state.stores.find((entry) => entry.name === values.ROOT_CA_NAME);
+  const existing = store?.metadata?.key;
+  if (store && existing) {
+    notes.ca.text = `Root CA '${store.name}' already exists and will be reused. Its key is ${existing.summary}, so the Root CA key settings are ignored.`;
+    if (store.metadata.keyWarning) {
+      notes.ca.text += ` ${store.metadata.keyWarning}`;
+      notes.ca.level = "warning";
+    }
+  } else {
+    const type = keyTypeOf(values.ROOT_CA_KEY_TYPE);
+    const size = resolvedKeySize(type, values.ROOT_CA_KEY_SIZE, "ca");
+    if (type === "ec" && size === "256") {
+      notes.ca.text = `P-256 is not recommended for a Root CA. ${CHROME_P256_NOTE}`;
+      notes.ca.level = "warning";
+    } else if (type === "rsa" && size === "2048") {
+      notes.ca.text = "RSA 2048 is a legacy size for a Root CA. Use P-384 or RSA 3072 and up.";
+      notes.ca.level = "warning";
+    } else if (type === "ec" && size === "521") {
+      notes.ca.text = "P-521 has limited browser support. P-384 is the safer choice.";
+      notes.ca.level = "warning";
+    }
   }
 
-  const choices = keySizeChoices(typeField.value);
-  const selected = resolvedKeySize(typeField.value, sizeField.value);
-  sizeField.innerHTML = choices
-    .map(
-      (option) =>
-        `<option value="${escapeHtml(option.value)}"${option.value === selected ? " selected" : ""}>${escapeHtml(option.label)}</option>`,
-    )
-    .join("");
-  sizeField.value = selected;
+  const certType = keyTypeOf(values.KEY_TYPE);
+  const certSize = resolvedKeySize(certType, values.KEY_SIZE, "cert");
+  if (certType === "rsa" && certSize === "2048") {
+    notes.cert.text = "RSA 2048 is a legacy size. P-384 or RSA 3072 and up is recommended.";
+    notes.cert.level = "warning";
+  } else if (certType === "ec" && certSize === "521") {
+    notes.cert.text = "Chrome does not accept P-521 server certificates. Use P-384 for browsers.";
+    notes.cert.level = "warning";
+  }
+
+  return notes;
+}
+
+function updateKeyNotes(form) {
+  if (!form) {
+    return;
+  }
+  const notes = keyNotes(readFormValues(form));
+  form.querySelectorAll("[data-key-note]").forEach((node) => {
+    const note = notes[node.dataset.keyNote];
+    node.textContent = note?.text || "";
+    node.hidden = !note?.text;
+    node.classList.toggle("warning", note?.level === "warning");
+  });
 }
 
 function renderOptions(options, selected) {
@@ -297,10 +404,11 @@ function renderField(key, prefix) {
   const fieldClass = meta.full ? "field full" : "field";
   let options = meta.options || [];
   let selectedValue = value;
-  if (key === "KEY_SIZE") {
-    const keyType = keyTypeOf(state.config.KEY_TYPE);
-    options = keySizeChoices(keyType);
-    selectedValue = resolvedKeySize(keyType, value);
+  if (key === "KEY_SIZE" || key === "ROOT_CA_KEY_SIZE") {
+    const role = roleOfSizeKey(key);
+    const keyType = keyTypeOf(state.config[KEY_ROLES[role].type]);
+    options = keySizeChoices(keyType, role);
+    selectedValue = resolvedKeySize(keyType, value, role);
   }
 
   let control = `<input id="${id}" name="${key}" value="${escapeHtml(value)}" />`;
@@ -525,14 +633,15 @@ async function copyText(value, message) {
 
 function sectionSummary(name, values) {
   if (name === "rootCa") {
-    return values.ROOT_CA_NAME || "Unset";
+    const keyType = values.ROOT_CA_KEY_TYPE || "ec";
+    return `${values.ROOT_CA_NAME || "Unset"} · ${keySizeSummary(keyType, values.ROOT_CA_KEY_SIZE, "ca")}`;
   }
   if (name === "certificate") {
-    return values.CERT_COMMON_NAME || values.CERT_NAME || "Unset";
+    const keyType = values.KEY_TYPE || "ec";
+    return `${values.CERT_COMMON_NAME || values.CERT_NAME || "Unset"} · ${keySizeSummary(keyType, values.KEY_SIZE)}`;
   }
   if (name === "advanced") {
-    const keyType = values.KEY_TYPE || "ec";
-    return `${keyType} ${keySizeSummary(keyType, values.KEY_SIZE)} · regenerate ${values.FORCE_REGENERATE || "no"}`;
+    return `${values.SIGNATURE_DIGEST || "auto"} digest · regenerate ${values.FORCE_REGENERATE || "no"}`;
   }
   if (name === "webui") {
     return `${values.WEBUI_BIND || "127.0.0.1"}:${values.WEBUI_PORT || "8443"}`;
@@ -565,7 +674,12 @@ function renderFormSections(container, options = {}) {
   const sections = Object.entries(state.sections)
     .filter(([name]) => includeWebUi || name !== "webui")
     .map(([name, section]) => {
-      const fields = section.keys.map((key) => renderField(key, `${formPrefix}-${name}`)).join("");
+      const noteRole = name === "rootCa" ? "ca" : name === "certificate" ? "cert" : "";
+      const keyNote = noteRole
+        ? `<p class="key-note" data-key-note="${noteRole}" hidden></p>`
+        : "";
+      const fields =
+        section.keys.map((key) => renderField(key, `${formPrefix}-${name}`)).join("") + keyNote;
       if (!collapsible) {
         return `
           <section class="form-section">
@@ -590,6 +704,7 @@ function renderFormSections(container, options = {}) {
     });
 
   container.innerHTML = sections.join("");
+  updateKeyNotes(container.closest("form"));
   if (collapsible) {
     refreshSectionSummaries();
   }
@@ -819,6 +934,22 @@ function syncSelectionChecks() {
   syncExportSelectedButtons();
 }
 
+function keyLine(metadata) {
+  if (!metadata?.key?.summary) {
+    return "";
+  }
+  const signature = metadata.key.signatureAlgorithm
+    ? ` · signed ${metadata.key.signatureAlgorithm}`
+    : "";
+  return `${metadata.key.summary}${signature}`;
+}
+
+function renderKeyWarningBadge(metadata, label = "Replace CA") {
+  return metadata?.keyWarning
+    ? `<span class="badge warning" title="${escapeHtml(metadata.keyWarning)}">${escapeHtml(label)}</span>`
+    : "";
+}
+
 function renderStoreCard(store, compact = false) {
   const rootExpiryClass = expiryRowClass(store.metadata?.notAfter);
   const reuseStoreButton =
@@ -880,6 +1011,7 @@ function renderStoreCard(store, compact = false) {
               >${escapeHtml(cert.name)}</button>
               <div class="meta-label">${escapeHtml(formatSubject(metadata.subject))}</div>
               <div class="meta-label">${escapeHtml(metadata.subjectAltName || "No SAN data")}</div>
+              ${metadata.key ? `<div class="meta-label">Key: ${escapeHtml(keyLine(metadata))}</div>` : ""}
             </div>
           </div>
           <div class="cert-actions">
@@ -969,7 +1101,16 @@ function renderStoreCard(store, compact = false) {
           <span class="meta-label">Root CA valid until</span>
           <span class="meta-value">${escapeHtml(formatDate(store.metadata?.notAfter))}</span>
         </div>
+        ${
+          store.metadata?.key
+            ? `<div class="meta-item">
+          <span class="meta-label">Root CA key</span>
+          <span class="meta-value">${escapeHtml(keyLine(store.metadata))} ${renderKeyWarningBadge(store.metadata)}</span>
+        </div>`
+            : ""
+        }
       </div>
+      ${store.metadata?.keyWarning ? `<p class="key-note warning">${escapeHtml(store.metadata.keyWarning)}</p>` : ""}
       <div class="download-row">
         <span class="meta-label">Root CA</span>
         ${rootDownloads || `<span class="meta-label">No public artifacts</span>`}
@@ -1050,6 +1191,12 @@ function updateStoreSearchCount(stores) {
 }
 
 function renderStores() {
+  renderStoreViews();
+  updateKeyNotes(els.generateForm);
+  updateKeyNotes(els.configForm);
+}
+
+function renderStoreViews() {
   renderExpiring();
   pruneSelection();
   const stores = sortedStores();
@@ -1106,6 +1253,7 @@ function renderTreeNode(storeName, kind, name, metadata, extraBadge = "") {
       : "No common name";
   const certAttr = kind === "certificate" ? ` data-cert="${escapeHtml(name)}"` : "";
   const expiryClass = expiryRowClass(metadata?.notAfter);
+  const keyText = metadata?.key?.summary || "";
 
   return `
     <button
@@ -1119,10 +1267,12 @@ function renderTreeNode(storeName, kind, name, metadata, extraBadge = "") {
       <span class="tree-node-kicker">
         <span class="badge">${role}</span>
         ${renderExpiryBadge(metadata?.notAfter)}
+        ${kind === "root" ? renderKeyWarningBadge(metadata) : ""}
         ${extraBadge}
       </span>
       <span class="tree-node-title">${escapeHtml(name)}</span>
       <span class="tree-node-cn">${escapeHtml(commonName)}</span>
+      ${keyText ? `<span class="tree-node-cn">${escapeHtml(keyText)}</span>` : ""}
     </button>
   `;
 }
@@ -1278,6 +1428,18 @@ function renderDetail() {
         <dt>Expiry</dt>
         <dd>${renderExpiryBadge(metadata.notAfter)} ${escapeHtml(formatDate(metadata.notAfter))}</dd>
       </div>
+      ${
+        metadata.key
+          ? `<div class="wide">
+        <dt>Key</dt>
+        <dd>${escapeHtml(metadata.key.summary)}</dd>
+      </div>
+      <div class="wide">
+        <dt>Signature</dt>
+        <dd>${escapeHtml(metadata.key.signatureAlgorithm || "Unknown")}</dd>
+      </div>`
+          : ""
+      }
       <div class="wide">
         <dt>SHA-256 fingerprint</dt>
         <dd class="fingerprint">${escapeHtml(fingerprint)}</dd>
@@ -1287,6 +1449,7 @@ function renderDetail() {
         <dd><code class="path-value">${escapeHtml(detail.relativeCert)}</code></dd>
       </div>
     </dl>
+    ${metadata.keyWarning ? `<p class="key-note warning">${escapeHtml(metadata.keyWarning)}</p>` : ""}
     <div class="download-row">
       <span class="meta-label">Download</span>
       ${renderDownloadButtons(detail.storeName, detail.certName, detail.artifacts) || `<span class="meta-label">No artifacts available</span>`}
@@ -1459,6 +1622,11 @@ async function handleGenerate(event) {
     renderTrustGuide();
     if ((result.output || "").includes("already exists")) {
       showToast("Certificate already exists. Set Force Regenerate to yes to overwrite.", "warning");
+    } else if (/Warning: the Root CA/.test(result.output || "")) {
+      showToast(
+        "Certificate generated, but the Root CA key is not recommended. Replace the Root CA; see the log.",
+        "warning",
+      );
     } else {
       showToast("Certificate generation completed.");
     }
@@ -1569,7 +1737,10 @@ async function handleReuseStore(storeName) {
     if (result.encryptedKey) {
       message += " This Root CA key is encrypted — enter ROOT_CA_PASSPHRASE before generating.";
     }
-    showToast(message, result.encryptedKey ? "warning" : "info");
+    if (result.rootKeyWarning) {
+      message += ` ${result.rootKeyWarning}`;
+    }
+    showToast(message, result.encryptedKey || result.rootKeyWarning ? "warning" : "info");
   } catch (error) {
     showToast(error.message, "error");
   } finally {
@@ -2254,6 +2425,7 @@ function renderChainCards(chain) {
           <strong>${certificate.index}. ${escapeHtml(certificate.commonName || certificate.subject || "Certificate")}</strong>
           <div class="meta-label">Subject: ${escapeHtml(certificate.subject || "Unknown")}</div>
           <div class="meta-label">Issuer: ${escapeHtml(certificate.issuer || "Unknown")}</div>
+          <div class="meta-label">Key: ${escapeHtml(certificate.key?.summary || "Unknown")}${certificate.signatureAlgorithm ? ` · signature ${escapeHtml(certificate.signatureAlgorithm)}` : ""}</div>
           <div class="meta-label">${escapeHtml(relation)}</div>
         </article>
       `;
@@ -2284,6 +2456,7 @@ function renderInspect(info) {
       ${infoRow("Valid until", certificate.notAfter)}
       ${infoRow("Serial", certificate.serial)}
       ${infoRow("Key", certificate.key?.summary)}
+      ${infoRow("Signature algorithm", certificate.signatureAlgorithm)}
       <div class="wide">
         <dt>SHA-256 fingerprint</dt>
         <dd class="fingerprint">${escapeHtml(fingerprints.sha256 || "Unavailable")}</dd>
@@ -2297,6 +2470,7 @@ function renderInspect(info) {
       ${infoRow("Extended key usage", certificate.extendedKeyUsage, true)}
       ${infoRow("Source", certificate.sourceFile)}
     </dl>
+    ${certificate.keyWarning ? `<p class="key-note warning">${escapeHtml(certificate.keyWarning)}</p>` : ""}
     <section>
       <h3>Chain</h3>
       ${renderChainCards(info.chain)}
@@ -2896,12 +3070,27 @@ function openSelectedExport() {
   openExport({ scope: "selection", items });
 }
 
+const KEY_FIELD_NAMES = new Set([
+  "ROOT_CA_NAME",
+  "ROOT_CA_KEY_TYPE",
+  "ROOT_CA_KEY_SIZE",
+  "KEY_TYPE",
+  "KEY_SIZE",
+]);
+
 function handleKeyTypeChange(event) {
-  if (event.target?.name !== "KEY_TYPE" || !event.target.form) {
+  const name = event.target?.name;
+  const form = event.target?.form;
+  if (!form || !KEY_FIELD_NAMES.has(name)) {
     return;
   }
-  syncKeySizeField(event.target.form);
-  if (event.target.form === els.generateForm) {
+  if (name === "KEY_TYPE") {
+    syncKeySizeField(form, "cert");
+  } else if (name === "ROOT_CA_KEY_TYPE") {
+    syncKeySizeField(form, "ca");
+  }
+  updateKeyNotes(form);
+  if (form === els.generateForm) {
     refreshSectionSummaries();
   }
 }
@@ -2942,9 +3131,14 @@ document.addEventListener("keydown", (event) => {
 els.generateForm.addEventListener("submit", handleGenerate);
 els.generateForm.addEventListener("change", handleKeyTypeChange);
 els.configForm.addEventListener("change", handleKeyTypeChange);
+els.configForm.addEventListener("input", (event) => {
+  if (event.target?.name === "ROOT_CA_NAME") {
+    updateKeyNotes(els.configForm);
+  }
+});
 els.generateForm.addEventListener("input", (event) => {
-  if (event.target?.name === "KEY_TYPE") {
-    syncKeySizeField(els.generateForm);
+  if (event.target?.name === "ROOT_CA_NAME") {
+    updateKeyNotes(els.generateForm);
   }
   refreshSectionSummaries();
   if (applyingPreset) {

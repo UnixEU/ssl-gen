@@ -1402,3 +1402,22 @@ details.form-section .field-grid {
     width: 200px;
   }
 }
+.key-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.08);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.key-note[hidden] {
+  display: none;
+}
+
+.key-note.warning {
+  border-left-color: var(--warning);
+  background: rgba(251, 191, 36, 0.1);
+}

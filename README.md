@@ -97,6 +97,8 @@ All settings live in `.env`. File and folder names are taken directly from `ROOT
 | `ROOT_CA_COMMON_NAME` | Common Name (CN) for the Root CA |
 | `ROOT_CA_VALIDITY_DAYS` | Root CA validity period in days |
 | `ROOT_CA_PASSPHRASE` | Optional passphrase to encrypt the Root CA private key |
+| `ROOT_CA_KEY_TYPE` | Root CA key algorithm: `ec` or `rsa`. Empty uses `KEY_TYPE`. Default `ec` |
+| `ROOT_CA_KEY_SIZE` | Root CA key size: EC `256`, `384`, or `521`, or RSA `2048`, `3072`, or `4096`. Default `384`. Empty uses `KEY_SIZE`. See [Key types, curves, and digests](#key-types-curves-and-digests) |
 
 ### SSL Certificate Settings
 
@@ -112,13 +114,14 @@ All settings live in `.env`. File and folder names are taken directly from `ROOT
 | `CERT_DNS_NAMES` | SAN entries, separated by commas (IPs are auto-detected) |
 | `CERT_IP_ADDRESSES` | Optional extra IP SAN entries, separated by commas |
 | `CERT_VALIDITY_DAYS` | Certificate validity period in days |
+| `KEY_TYPE` | Certificate key algorithm: `ec` or `rsa`. Default `ec` |
+| `KEY_SIZE` | Certificate key size: EC `256`, `384`, or `521`, or RSA `2048`, `3072`, or `4096`. Default `384` |
 
 ### Advanced Settings
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KEY_TYPE` | `ec` | Key algorithm: `ec` or `rsa` |
-| `KEY_SIZE` | `256` | EC `256`, `384`, or `521`, or RSA `2048`, `3072`, or `4096`. See field notes |
+| `SIGNATURE_DIGEST` | `auto` | `auto`, `sha256`, `sha384`, or `sha512`. `auto` matches the Root CA key |
 | `FORCE_REGENERATE` | `no` | Set to `yes` to overwrite an existing `CERT_NAME` |
 | `EXPORT_P12` | `yes` | Export a PKCS#12 (`.p12`) bundle |
 | `P12_PASSWORD` | `changeit` | Password for the exported `.p12` file |
@@ -142,6 +145,8 @@ ROOT_CA_ORGANIZATIONAL_UNIT=IT Department
 ROOT_CA_COMMON_NAME=My Local Root CA
 ROOT_CA_VALIDITY_DAYS=3650
 ROOT_CA_PASSPHRASE=
+ROOT_CA_KEY_TYPE=ec
+ROOT_CA_KEY_SIZE=384
 
 CERT_NAME=my-local-cert
 CERT_COUNTRY=US
@@ -153,9 +158,10 @@ CERT_COMMON_NAME=localhost
 CERT_DNS_NAMES=localhost,*.localhost,127.0.0.1
 CERT_IP_ADDRESSES=
 CERT_VALIDITY_DAYS=365
-
 KEY_TYPE=ec
-KEY_SIZE=256
+KEY_SIZE=384
+
+SIGNATURE_DIGEST=auto
 FORCE_REGENERATE=no
 EXPORT_P12=yes
 P12_PASSWORD=changeit
@@ -171,9 +177,33 @@ WEBUI_PORT=8443
 - **CERT_DNS_NAMES** — Hostnames and IP addresses, comma-separated. IPs like `127.0.0.1` are automatically added as IP SAN entries.
 - **CERT_COMMON_NAME** — Must appear in `CERT_DNS_NAMES`.
 - **Values with spaces** — Work without quotes (e.g. `IT Department`). Quoting is optional.
-- **KEY_SIZE** — For `KEY_TYPE=ec`, `256` is P-256 (`prime256v1`), `384` is P-384 (`secp384r1`), and `521` is P-521 (`secp521r1`). For `KEY_TYPE=rsa`, use `2048`, `3072`, or `4096`. The web UI dropdown follows the key type, and saving Configuration writes `KEY_SIZE` so `make certs` uses the same size. An explicit size applies to the certificate and to a Root CA created in that run. Existing Root CA keys are reused and are not resized.
+- **ROOT_CA_KEY_TYPE / ROOT_CA_KEY_SIZE** — Key for a Root CA that is created in this run. An existing Root CA key is reused and never resized. Leave both empty to use `KEY_TYPE` and `KEY_SIZE`, which is how earlier versions behaved.
+- **KEY_TYPE / KEY_SIZE** — Key for the certificate. For `ec`, `256` is P-256 (`prime256v1`), `384` is P-384 (`secp384r1`), and `521` is P-521 (`secp521r1`). For `rsa`, use `2048`, `3072`, or `4096`. When no size is set at all, the historical defaults apply: P-256, or a 4096-bit RSA Root CA and a 2048-bit RSA certificate. See [Key types, curves, and digests](#key-types-curves-and-digests).
+- **SIGNATURE_DIGEST** — Digest used to sign the Root CA and the certificate. `auto` picks one that matches the key of the Root CA doing the signing. Set `sha256`, `sha384`, or `sha512` to override it.
 - **FORCE_REGENERATE** — When `no`, re-running with the same `CERT_NAME` skips generation and prints a message.
 - **WEBUI_BIND / WEBUI_PORT** — Host address and port used by `make webui`. `WEBUI_BIND` must stay `127.0.0.1`.
+
+### Key types, curves, and digests
+
+New Root CAs and certificates default to **ECDSA P-384** signed with **SHA-384**. Older settings still work.
+
+| Choice | Root CA | Certificate | Notes |
+|--------|---------|-------------|-------|
+| EC P-384 (`384`) | Recommended | Recommended | CNSA 1.0 and Let's Encrypt recommend P-384 |
+| EC P-256 (`256`) | Not recommended | Fine | From 2027-03-15 Chrome distrusts CA certificates with P-256 keys that chain to public roots. A private Root CA you install yourself is not affected, but new Root CAs should use P-384 |
+| EC P-521 (`521`) | Limited support | Limited support | Chrome does not accept P-521 server certificates. Use it only for non-browser clients |
+| RSA 3072 or 4096 | Recommended | Recommended | CNSA 1.0 allows RSA 3072 or larger |
+| RSA 2048 | Legacy | Legacy | Still accepted, but marked legacy |
+
+With `SIGNATURE_DIGEST=auto` the digest follows the key that signs: P-256 uses SHA-256, P-384 uses SHA-384, P-521 uses SHA-512, RSA 2048 uses SHA-256, and RSA 3072 or larger uses SHA-384. The digest of a certificate follows the Root CA that signs it, so a P-384 certificate signed by an older P-256 Root CA is signed with SHA-256.
+
+**Existing files keep working.**
+
+- A `.env` from an earlier version has no `ROOT_CA_KEY_TYPE` or `ROOT_CA_KEY_SIZE`. A new Root CA then uses `KEY_TYPE` and `KEY_SIZE`, exactly as before. Only `.env.example` and a fresh `.env` created from it use P-384.
+- An existing Root CA is reused as is. Signing a certificate with an existing P-256 or RSA 2048 Root CA still works. The script prints a warning, and the web UI shows a **Replace CA** badge, because that Root CA should be replaced with a P-384 one.
+- Ed25519 is not offered. Browsers do not accept Ed25519 certificates for TLS, so it would not help the main use of this tool.
+
+To replace an old Root CA, use a new `ROOT_CA_NAME` (or delete the old store), generate with the defaults, and install the new Root CA in your trust stores.
 
 ---
 
@@ -317,7 +347,9 @@ Open **Hierarchy** and select a Root CA. The page draws that CA above the certif
 - **\*.local / LAN IP** — `host.local` and `*.local`, plus an optional LAN address as an IP SAN
 - **Wildcard** — `*.<apex>` and the apex name. The field starts at `dev.local`.
 
-Root CA, certificate, and advanced settings stay in collapsible sections. Collapsed sections are still included when you generate.
+Root CA, certificate, and advanced settings stay in collapsible sections. Collapsed sections are still included when you generate. The Root CA and Certificate sections each have a **Key Type** and a **Key Size** dropdown, and Advanced has a **Signature Digest** dropdown. The key sizes are labelled: P-384 and RSA 3072 are marked recommended, P-256 is marked not recommended for CAs, and RSA 2048 is marked legacy. A note under the fields warns about a P-256 or RSA 2048 Root CA. When the Root CA name matches a store that already exists, the note shows that store's real key instead, because the Root CA key settings are ignored for an existing CA. **Reset to default values** loads P-384 from `.env.example`.
+
+The Certificates page, the dashboard, and the Hierarchy view show each Root CA and certificate key (for example `ECDSA P-384 (secp384r1)`) and its signature algorithm. A Root CA with a P-256 or RSA 2048 key gets a **Replace CA** badge with the reason. **Reuse this RootCA** keeps the Root CA key as it is, offers a P-384 (or RSA 3072) key for the new certificate, and shows the warning.
 
 **Trust Guide** lists only Root CAs that exist under `./certs/`. It copies the macOS, Linux, and Windows install commands for the one you select. A name that is only in `.env` or `.env.example`, or a Root CA you already deleted, is not listed. When nothing is on disk, the page says so and hides the install commands and download. **Download Root .crt** saves only the public certificate at `./certs/<ROOT_CA_NAME>/<ROOT_CA_NAME>.crt` for a store that is actually there.
 
@@ -327,7 +359,7 @@ The Certificates page filters the list by name, subject, or SAN.
 
 From a certificate on the Certificates page, the dashboard, or the detail dialog:
 
-- **Info** shows OpenSSL-style fields for the `.crt` and, when `<name>-fullchain.pem` is present, each certificate in that file: subject, issuer, SANs, validity, serial, SHA-1 and SHA-256 fingerprints, key type and size, and basic constraints, key usage, and extended key usage. The chain is marked incomplete when the last certificate is not self-signed, and the order is marked wrong when an issuer does not match the next subject or the file does not start with this certificate.
+- **Info** shows OpenSSL-style fields for the `.crt` and, when `<name>-fullchain.pem` is present, each certificate in that file: subject, issuer, SANs, validity, serial, SHA-1 and SHA-256 fingerprints, key type, curve or size, signature algorithm, and basic constraints, key usage, and extended key usage. The chain is marked incomplete when the last certificate is not self-signed, and the order is marked wrong when an issuer does not match the next subject or the file does not start with this certificate.
 - **Convert** turns one X.509 certificate between PEM and DER. An unencrypted PEM or DER private key can be converted as well. Download the result, save it in the same store (`name.der` / `name.pem`, or `name-key.der` / `name-key.pem` for a key), or both. An existing file is kept until you confirm overwrite. PKCS#12 and encrypted keys are refused here; change those passwords instead.
 - **Change password** rewrites a private key or `.p12` that is already in the store. The current password is required when one is set. An unencrypted key, or a file with an empty password, can take a new password with the current field left blank. Type the new password twice. An empty password cannot replace an empty password.
 
@@ -440,7 +472,7 @@ Run the automated test suite locally:
 make test
 ```
 
-Tests build the Docker image, generate certificates using an isolated `.env.test`, verify the chain with `openssl verify`, confirm IP SAN entries, and check skip-on-existing behavior.
+Tests build the Docker image, generate certificates using an isolated `.env.test`, verify the chain with `openssl verify`, confirm IP SAN entries, and check skip-on-existing behavior. They also generate Root CA and certificate pairs for P-256, P-384, P-521, and RSA, check the curve and signature algorithm with `openssl x509 -text`, check that an older `.env` and an existing P-256 Root CA still work, and check that invalid key settings are rejected.
 
 CI runs the same tests on push and pull requests via GitHub Actions (`.github/workflows/test.yml`).
 
@@ -455,6 +487,8 @@ CI runs the same tests on push and pull requests via GitHub Actions (`.github/wo
 | `CERT_COMMON_NAME must appear in CERT_DNS_NAMES` | Add the CN to `CERT_DNS_NAMES` |
 | `At least one SAN entry is required` | Provide DNS or IP entries in `CERT_DNS_NAMES` or `CERT_IP_ADDRESSES` |
 | `Certificate already exists` | Change `CERT_NAME` or set `FORCE_REGENERATE=yes` |
+| `ROOT_CA_KEY_SIZE for ec must be 256, 384, or 521` | The size must match `ROOT_CA_KEY_TYPE` (or `KEY_TYPE` when that is empty) |
+| `Warning: the Root CA '...' uses an ECDSA P-256 key` | The Root CA was created with P-256. It still signs, but create a new Root CA with P-384 |
 | `Could not unlock existing Root CA key` | Set the correct `ROOT_CA_PASSPHRASE` for an encrypted CA |
 | Permission errors on output folder | Ensure the project directory is writable by Docker |
 | Browser still shows untrusted cert | Install the Root CA certificate in your system trust store |
