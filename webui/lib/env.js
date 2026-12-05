@@ -10,6 +10,8 @@ const ENV_KEYS = [
   "ROOT_CA_COMMON_NAME",
   "ROOT_CA_VALIDITY_DAYS",
   "ROOT_CA_PASSPHRASE",
+  "ROOT_CA_KEY_TYPE",
+  "ROOT_CA_KEY_SIZE",
   "CERT_NAME",
   "CERT_COUNTRY",
   "CERT_STATE",
@@ -22,6 +24,7 @@ const ENV_KEYS = [
   "CERT_VALIDITY_DAYS",
   "KEY_TYPE",
   "KEY_SIZE",
+  "SIGNATURE_DIGEST",
   "FORCE_REGENERATE",
   "EXPORT_P12",
   "P12_PASSWORD",
@@ -42,6 +45,8 @@ const ENV_SECTIONS = {
       "ROOT_CA_COMMON_NAME",
       "ROOT_CA_VALIDITY_DAYS",
       "ROOT_CA_PASSPHRASE",
+      "ROOT_CA_KEY_TYPE",
+      "ROOT_CA_KEY_SIZE",
     ],
   },
   certificate: {
@@ -57,11 +62,13 @@ const ENV_SECTIONS = {
       "CERT_DNS_NAMES",
       "CERT_IP_ADDRESSES",
       "CERT_VALIDITY_DAYS",
+      "KEY_TYPE",
+      "KEY_SIZE",
     ],
   },
   advanced: {
     title: "Advanced",
-    keys: ["KEY_TYPE", "KEY_SIZE", "FORCE_REGENERATE", "EXPORT_P12", "P12_PASSWORD"],
+    keys: ["SIGNATURE_DIGEST", "FORCE_REGENERATE", "EXPORT_P12", "P12_PASSWORD"],
   },
   webui: {
     title: "Web UI",
@@ -81,9 +88,15 @@ const ENV_COMMENTS = {
   CERT_IP_ADDRESSES:
     "Optional additional IP SAN entries, separated by commas",
   CERT_VALIDITY_DAYS: "SSL certificate validity in days",
-  KEY_TYPE: "Key algorithm: ec or rsa",
+  ROOT_CA_KEY_TYPE:
+    "Root CA key algorithm: ec or rsa. Leave empty to use KEY_TYPE.\nOnly used when a new Root CA is created; an existing Root CA keeps its key.",
+  ROOT_CA_KEY_SIZE:
+    "Root CA key size.\nEC: 384 (P-384 / secp384r1, recommended), 521 (P-521 / secp521r1), or 256 (P-256 / prime256v1).\n  P-256 is NOT recommended for CAs: Chrome distrusts CA certificates with P-256 keys\n  that chain to public roots from 2027-03-15. Private roots are not affected.\nRSA: 3072 or 4096 (recommended), or 2048 (legacy).\nLeave empty to use KEY_SIZE (or the historical default when that is empty too).",
+  KEY_TYPE: "Certificate key algorithm: ec or rsa",
   KEY_SIZE:
-    "Key size. EC: 256 (P-256 / prime256v1), 384 (P-384 / secp384r1), or 521 (P-521 / secp521r1).\nRSA: 2048, 3072, or 4096. Used for the certificate and for a new Root CA.\nLeave empty to keep the historical default: P-256, or a 4096-bit RSA Root CA and a 2048-bit RSA certificate.",
+    "Key size for the certificate.\nEC: 384 (P-384 / secp384r1, recommended by CNSA 1.0 and Let's Encrypt), 256 (P-256 / prime256v1,\n  widely compatible), or 521 (P-521 / secp521r1, not accepted by Chrome for TLS).\nRSA: 3072 or 4096 (recommended), or 2048 (legacy).\nLeave empty to keep the historical default: P-256, or a 2048-bit RSA certificate\n(and a 4096-bit RSA Root CA when ROOT_CA_KEY_SIZE is empty too).",
+  SIGNATURE_DIGEST:
+    "Signature digest: auto, sha256, sha384, or sha512.\nauto matches the Root CA key: P-256 sha256, P-384 sha384, P-521 sha512,\nRSA 2048 sha256, RSA 3072 and 4096 sha384.",
   FORCE_REGENERATE:
     "Overwrite an existing certificate with the same CERT_NAME: yes or no",
   EXPORT_P12: "Export a PKCS#12 (.p12) bundle: yes or no",
@@ -99,7 +112,9 @@ function trim(value) {
 const RSA_KEY_SIZES = ["2048", "3072", "4096"];
 const EC_KEY_SIZES = ["256", "384", "521"];
 
-function keySizeError(keyType, keySize) {
+const SIGNATURE_DIGESTS = ["auto", "sha256", "sha384", "sha512"];
+
+function keySizeError(keyType, keySize, label = "KEY_SIZE") {
   const type = trim(keyType || "");
   if (type !== "rsa" && type !== "ec") {
     return null;
@@ -116,8 +131,8 @@ function keySizeError(keyType, keySize) {
   }
 
   return type === "rsa"
-    ? "KEY_SIZE for rsa must be 2048, 3072, or 4096"
-    : "KEY_SIZE for ec must be 256, 384, or 521";
+    ? `${label} for rsa must be 2048, 3072, or 4096`
+    : `${label} for ec must be 256, 384, or 521`;
 }
 
 function parseEnvFile(content) {
@@ -192,9 +207,23 @@ function readMergedEnv(envPath, examplePath) {
 
   const defaults = readEnvFile(examplePath);
   const saved = readSavedEnvValues(envPath);
+  const values = { ...defaults, ...saved.values };
+
+  // A .env written before the Root CA key settings existed used KEY_TYPE and KEY_SIZE
+  // for the Root CA too. Show those effective values instead of the new defaults so
+  // that generating with an older .env behaves exactly as it did.
+  if (
+    saved.exists &&
+    !("ROOT_CA_KEY_TYPE" in saved.values) &&
+    !("ROOT_CA_KEY_SIZE" in saved.values)
+  ) {
+    const type = trim(values.KEY_TYPE || "ec");
+    values.ROOT_CA_KEY_TYPE = type;
+    values.ROOT_CA_KEY_SIZE = trim(values.KEY_SIZE ?? "") || (type === "rsa" ? "4096" : "256");
+  }
 
   return {
-    values: { ...defaults, ...saved.values },
+    values,
     defaults,
     envExists: saved.exists,
   };
@@ -296,6 +325,26 @@ function validateConfig(values) {
     if (sizeError) {
       errors.push(sizeError);
     }
+  }
+
+  const rootKeyType = trim(values.ROOT_CA_KEY_TYPE ?? "");
+  if (!["", "ec", "rsa"].includes(rootKeyType)) {
+    errors.push("ROOT_CA_KEY_TYPE must be 'ec' or 'rsa' (or empty to use KEY_TYPE)");
+  } else {
+    const effectiveType = rootKeyType || values.KEY_TYPE || "ec";
+    const rootSizeError = keySizeError(
+      effectiveType,
+      values.ROOT_CA_KEY_SIZE,
+      "ROOT_CA_KEY_SIZE",
+    );
+    if (rootSizeError) {
+      errors.push(rootSizeError);
+    }
+  }
+
+  const digest = trim(values.SIGNATURE_DIGEST ?? "");
+  if (digest && !SIGNATURE_DIGESTS.includes(digest)) {
+    errors.push("SIGNATURE_DIGEST must be auto, sha256, sha384, or sha512");
   }
 
   const dnsNames = (values.CERT_DNS_NAMES ?? "")

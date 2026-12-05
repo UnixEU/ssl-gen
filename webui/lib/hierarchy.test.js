@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
-const { discoverStores, signedByRootCa } = require("./certs");
+const { buildReuseConfig, discoverStores, signedByRootCa } = require("./certs");
 
 function openssl(args, cwd) {
   execFileSync("openssl", args, { cwd, stdio: "ignore" });
@@ -124,4 +124,29 @@ test("discoverStores places signed certificates under their Root CA", () => {
   assert.equal(byName.stranger.metadata.commonName, "Stranger");
   assert.equal(byName.notes.signedByRoot, false);
   assert.equal(byName.notes.metadata, null);
+
+  // Key details come from the certificate. A P-256 Root CA gets a replace warning,
+  // a P-256 certificate under it does not.
+  assert.equal(stores[0].metadata.key.type, "ec");
+  assert.equal(stores[0].metadata.key.bits, 256);
+  assert.equal(stores[0].metadata.key.curveLabel, "P-256");
+  assert.match(stores[0].metadata.key.signatureAlgorithm, /SHA256/i);
+  assert.match(stores[0].metadata.keyWarning, /2027-03-15/);
+  assert.equal(byName["api-local"].metadata.key.curveLabel, "P-256");
+  assert.equal(byName["api-local"].metadata.keyWarning, "");
+
+  // Reusing an existing P-256 Root CA keeps signing possible, reports the warning,
+  // and offers a P-384 key for the new certificate.
+  const reuse = buildReuseConfig(projectRoot, storeName, {});
+  assert.equal(reuse.values.ROOT_CA_KEY_TYPE, "ec");
+  assert.equal(reuse.values.ROOT_CA_KEY_SIZE, "256");
+  assert.equal(reuse.values.KEY_TYPE, "ec");
+  assert.equal(reuse.values.KEY_SIZE, "384");
+  assert.equal(reuse.values.SIGNATURE_DIGEST, "auto");
+  assert.match(reuse.rootKeyWarning, /replaced/);
+  assert.equal(reuse.rootKey.curveLabel, "P-256");
+  assert.equal(
+    buildReuseConfig(projectRoot, storeName, { KEY_TYPE: "ec", KEY_SIZE: "521" }).values.KEY_SIZE,
+    "521",
+  );
 });

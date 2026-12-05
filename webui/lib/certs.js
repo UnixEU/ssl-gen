@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
+const { parseKeyInfo, rootCaKeyWarning, leafKeyWarning, recommendedLeafSize } = require("./keys");
 
 const CERTS_DIR_NAME = "certs";
 const SAFE_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
@@ -103,6 +104,26 @@ function readCertMetadata(certPath) {
   } catch {
     return null;
   }
+}
+
+function readKeyMetadata(certPath, role) {
+  try {
+    const text = execFileSync("openssl", ["x509", "-in", certPath, "-noout", "-text"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const key = parseKeyInfo(text);
+    return {
+      key,
+      keyWarning: role === "root" ? rootCaKeyWarning(key) : leafKeyWarning(key),
+    };
+  } catch {
+    return { key: null, keyWarning: "" };
+  }
+}
+
+function withKeyMetadata(metadata, certPath, role) {
+  return metadata ? { ...metadata, ...readKeyMetadata(certPath, role) } : metadata;
 }
 
 function isCertificateStore(storePath, storeName) {
@@ -271,7 +292,8 @@ function discoverStores(projectRoot) {
     }
 
     const files = listEntries(storePath);
-    const rootMetadata = readCertMetadata(path.join(storePath, `${entry.name}.crt`));
+    const rootCertPath = path.join(storePath, `${entry.name}.crt`);
+    const rootMetadata = withKeyMetadata(readCertMetadata(rootCertPath), rootCertPath, "root");
     const certNames = new Set();
 
     for (const file of files) {
@@ -291,7 +313,7 @@ function discoverStores(projectRoot) {
     const certificates = [...certNames].sort().map((certName) => {
       const certPath = path.join(storePath, `${certName}.crt`);
       const keyPath = path.join(storePath, `${certName}.key`);
-      const metadata = readCertMetadata(certPath);
+      const metadata = withKeyMetadata(readCertMetadata(certPath), certPath, "leaf");
 
       return {
         name: certName,
@@ -434,6 +456,24 @@ function buildReuseConfig(projectRoot, storeName, certDefaults = {}) {
   }
   const metadata = readCertMetadata(rootCert);
   const dn = parseSubjectDn(metadata?.subject || "");
+  const { key: rootKeyInfo, keyWarning } = readKeyMetadata(rootCert, "root");
+  const rootKeyType =
+    rootKeyInfo?.type === "rsa" || rootKeyInfo?.type === "ec"
+      ? rootKeyInfo.type
+      : detectKeyType(rootKey);
+  // Only offer sizes the form can express; an unusual existing key is still reused as is.
+  const rootKeyBits = rootKeyInfo?.bits ? String(rootKeyInfo.bits) : "";
+  const rootKeySize = (rootKeyType === "rsa" ? ["2048", "3072", "4096"] : ["256", "384", "521"]).includes(
+    rootKeyBits,
+  )
+    ? rootKeyBits
+    : "";
+  // A new certificate keeps the Root CA's key type, but its size follows the
+  // recommended default rather than the (possibly outdated) size of the Root CA.
+  const leafKeySize =
+    certDefaults.KEY_TYPE === rootKeyType && certDefaults.KEY_SIZE
+      ? certDefaults.KEY_SIZE
+      : recommendedLeafSize(rootKeyType);
 
   return {
     values: {
@@ -457,12 +497,18 @@ function buildReuseConfig(projectRoot, storeName, certDefaults = {}) {
       CERT_DNS_NAMES: certDefaults.CERT_DNS_NAMES || "localhost",
       CERT_IP_ADDRESSES: certDefaults.CERT_IP_ADDRESSES || "",
       CERT_VALIDITY_DAYS: certDefaults.CERT_VALIDITY_DAYS || "365",
-      KEY_TYPE: detectKeyType(rootKey),
+      ROOT_CA_KEY_TYPE: rootKeyType,
+      ROOT_CA_KEY_SIZE: rootKeySize,
+      KEY_TYPE: rootKeyType,
+      KEY_SIZE: leafKeySize,
+      SIGNATURE_DIGEST: certDefaults.SIGNATURE_DIGEST || "auto",
       FORCE_REGENERATE: "no",
       EXPORT_P12: certDefaults.EXPORT_P12 || "yes",
       P12_PASSWORD: certDefaults.P12_PASSWORD || "changeit",
     },
     encryptedKey: isKeyEncrypted(rootKey),
+    rootKey: rootKeyInfo,
+    rootKeyWarning: keyWarning,
   };
 }
 
