@@ -500,14 +500,29 @@ function localSession(handler) {
       res.writeHead(400).end("Invalid request path");
       return;
     }
+    if (req.method === "GET" && decodedPath === "/api/session" &&
+        req.headers["x-sslgen-session"] === "refresh") {
+      res.writeHead(204, {
+        "Cache-Control": "no-store",
+        "Set-Cookie": sessionCookie + "; Path=/; Secure; HttpOnly; SameSite=Strict",
+      }).end();
+      return;
+    }
     const protectedRequest = !["GET", "HEAD"].includes(req.method) ||
       /\/download\/(?:key|p12)\/?$/i.test(decodedPath);
     if (protectedRequest && !cookie?.split(/;\s*/).includes(sessionCookie)) {
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ message: "Open the SSL Gen home page to start a local session" }));
+      res.writeHead(403, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "X-SSLGen-Session": "required",
+      });
+      res.end(JSON.stringify({
+        message: "A local session is required. Allow cookies for this address and reload SSL Gen.",
+      }));
       return;
     }
     if (req.method === "GET" && pathname === "/") {
+      res.setHeader("Cache-Control", "no-store");
       res.setHeader("Set-Cookie", sessionCookie + "; Path=/; Secure; HttpOnly; SameSite=Strict");
     }
     handler(req, res);
@@ -539,4 +554,4 @@ if (require.main === module) {
   start();
 }
 
-module.exports = { app };
+module.exports = { app, localSession };

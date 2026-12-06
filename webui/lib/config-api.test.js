@@ -18,7 +18,7 @@ fs.writeFileSync(
 
 const previousRoot = process.env.PROJECT_ROOT;
 process.env.PROJECT_ROOT = projectRoot;
-const { app } = require("../server");
+const { app, localSession } = require("../server");
 if (previousRoot === undefined) {
   delete process.env.PROJECT_ROOT;
 } else {
@@ -159,4 +159,43 @@ test("generate writes .env only when save is explicitly true", async () => {
   assert.match(written, /ROOT_CA_PASSPHRASE=s3cret-pass/);
   assert.match(written, /P12_PASSWORD=secret-p12/);
   assert.equal(fs.existsSync(path.join(projectRoot, ".env.run")), false);
+});
+
+test("a stale local session can be refreshed before deleting a Root CA", async () => {
+  const store = path.join(projectRoot, "certs", "disposable-ca");
+  fs.mkdirSync(store, { recursive: true });
+  fs.writeFileSync(path.join(store, "disposable-ca.crt"), "test certificate");
+  const sessionServer = http.createServer(localSession(app));
+  await new Promise((resolve) => sessionServer.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${sessionServer.address().port}`;
+  const storeUrl = `${base}/api/stores/disposable-ca`;
+  try {
+    const stale = await fetch(storeUrl, {
+      method: "DELETE", headers: { Cookie: "__Host-sslgen=stale" },
+    });
+    assert.equal(stale.status, 403);
+    assert.equal(stale.headers.get("X-SSLGen-Session"), "required");
+    assert.equal(fs.existsSync(store), true);
+
+    const blocked = await fetch(`${base}/api/session`, {
+      headers: { Origin: "https://example.test", "X-SSLGen-Session": "refresh" },
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.get("Set-Cookie"), null);
+
+    const session = await fetch(`${base}/api/session`, {
+      headers: { "X-SSLGen-Session": "refresh" },
+    });
+    assert.equal(session.status, 204);
+    assert.equal(session.headers.get("Cache-Control"), "no-store");
+    const cookie = session.headers.get("Set-Cookie");
+    assert.match(cookie, /; Secure; HttpOnly; SameSite=Strict$/);
+    const deleted = await fetch(storeUrl, {
+      method: "DELETE", headers: { Cookie: cookie.split(";")[0] },
+    });
+    assert.equal(deleted.status, 200);
+    assert.equal(fs.existsSync(store), false);
+  } finally {
+    await new Promise((resolve) => sessionServer.close(resolve));
+  }
 });

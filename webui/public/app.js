@@ -184,8 +184,23 @@ const ARTIFACTS = [
   ["key", ".key"],
 ];
 
+async function localFetch(path, options) {
+  const response = await fetch(path, options);
+  if (response.status !== 403 || response.headers.get("X-SSLGen-Session") !== "required") {
+    return response;
+  }
+
+  // The server rejected the request before running the action. Refreshing a
+  // stale session and sending the confirmed request once more is safe.
+  const session = await fetch("/api/session", {
+    cache: "no-store",
+    headers: { "X-SSLGen-Session": "refresh" },
+  });
+  return session.status === 204 ? fetch(path, options) : response;
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const response = await localFetch(path, {
     ...options,
     cache: "no-store",
     headers: {
@@ -1830,7 +1845,7 @@ async function handleDownload(storeName, certName, artifact) {
     }
   }
 
-  const response = await fetch(downloadUrl(storeName, certName, artifact, artifact === "key"));
+  const response = await localFetch(downloadUrl(storeName, certName, artifact, artifact === "key"));
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     throw new Error(payload.message || "Download failed");
@@ -1855,7 +1870,7 @@ async function handleCopyPem() {
   if (!state.detail) {
     return;
   }
-  const response = await fetch(
+  const response = await localFetch(
     downloadUrl(state.detail.storeName, state.detail.certName, "crt"),
   );
   if (!response.ok) {
@@ -2132,7 +2147,7 @@ function renderImportPreview(preview) {
 }
 
 async function postImport(pathname, fields) {
-  const response = await fetch(pathname, {
+  const response = await localFetch(pathname, {
     method: "POST",
     headers: { "Content-Type": "application/vnd.ssl-gen.import+json" },
     body: JSON.stringify(fields),
@@ -2185,7 +2200,7 @@ async function handleConfirmExport() {
 
   setBusy(true, "Building archive...");
   try {
-    const response = await fetch("/api/export", {
+    const response = await localFetch("/api/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2829,7 +2844,7 @@ async function handleConfirmConvert() {
 }
 
 async function postConvert(body) {
-  const response = await fetch("/api/convert", {
+  const response = await localFetch("/api/convert", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
