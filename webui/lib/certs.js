@@ -1,14 +1,19 @@
 const fs = require("fs");
+const { X509Certificate } = require("node:crypto");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const { parseKeyInfo, rootCaKeyWarning, leafKeyWarning, recommendedLeafSize } = require("./keys");
 
 const CERTS_DIR_NAME = "certs";
-const SAFE_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const SAFE_NAME_PATTERN = /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/;
 
 const DOWNLOAD_ARTIFACTS = {
   crt: {
     extension: ".crt",
+    contentType: "application/x-pem-file",
+  },
+  server: {
+    extension: "-server.pem",
     contentType: "application/x-pem-file",
   },
   fullchain: {
@@ -31,8 +36,8 @@ function getCertsRoot(projectRoot) {
 }
 
 function validateSafeName(value, label) {
-  if (!SAFE_NAME_PATTERN.test(value)) {
-    throw new Error(
+  if (typeof value !== "string" || !SAFE_NAME_PATTERN.test(value)) {
+    throw httpError(400,
       `${label} may only contain letters, numbers, dots, underscores, and hyphens`,
     );
   }
@@ -129,7 +134,7 @@ function withKeyMetadata(metadata, certPath, role) {
 function isCertificateStore(storePath, storeName) {
   const rootCert = path.join(storePath, `${storeName}.crt`);
   try {
-    return fs.statSync(rootCert).isFile();
+    return fs.lstatSync(rootCert).isFile();
   } catch {
     return false;
   }
@@ -139,8 +144,13 @@ function getStorePath(projectRoot, storeName) {
   validateSafeName(storeName, "Store name");
   const storePath = path.join(getCertsRoot(projectRoot), storeName);
 
-  if (!isCertificateStore(storePath, storeName)) {
-    throw new Error(`Certificate store '${storeName}' was not found`);
+  const certsStat = fs.lstatSync(getCertsRoot(projectRoot), { throwIfNoEntry: false });
+  const storeStat = fs.lstatSync(storePath, { throwIfNoEntry: false });
+  if (certsStat?.isSymbolicLink() || storeStat?.isSymbolicLink()) {
+    throw httpError(400, "Certificate store escapes the certificate directory");
+  }
+  if (!storeStat?.isDirectory() || !isCertificateStore(storePath, storeName)) {
+    throw httpError(404, `Certificate store '${storeName}' was not found`);
   }
 
   return storePath;
@@ -182,6 +192,7 @@ function resolveDownloadArtifact(projectRoot, storeName, certName, artifact, opt
     throw withStatus(error, 400);
   }
 
+  if (certName === storeName) throw httpError(400, "Use the Root CA action for this name");
   const baseName = certName || storeName;
   if (certName) {
     try {
@@ -208,7 +219,7 @@ function resolveDownloadArtifact(projectRoot, storeName, certName, artifact, opt
   try {
     resolvedStore = getStorePath(projectRoot, storeName);
   } catch (error) {
-    throw withStatus(error, 404);
+    throw withStatus(error, error.statusCode || 404);
   }
 
   if (path.resolve(resolvedStore) !== storePath) {
@@ -249,26 +260,20 @@ function resolveDownloadArtifact(projectRoot, storeName, certName, artifact, opt
   };
 }
 
-function normalizeDn(value = "") {
-  return String(value)
-    .replace(/^(subject|issuer)=/i, "")
-    .trim()
-    .replace(/\s*=\s*/g, "=")
-    .replace(/\s*,\s*/g, ",")
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-}
-
 function commonNameFromSubject(subject = "") {
   const cleaned = String(subject).replace(/^(subject|issuer)=/i, "").trim();
   const match = cleaned.match(/(?:^|[,/])\s*CN\s*=\s*([^,/]+)/i);
   return match ? match[1].trim() : "";
 }
 
-function signedByRootCa(rootMetadata, certMetadata) {
-  const rootDn = normalizeDn(rootMetadata?.subject || "");
-  const issuerDn = normalizeDn(certMetadata?.issuer || "");
-  return Boolean(rootDn) && issuerDn === rootDn;
+function signedByRootCa(rootCertPath, certPath) {
+  try {
+    const issuer = new X509Certificate(fs.readFileSync(rootCertPath));
+    const cert = new X509Certificate(fs.readFileSync(certPath));
+    return issuer.ca && cert.checkIssued(issuer) && cert.verify(issuer.publicKey);
+  } catch {
+    return false;
+  }
 }
 
 function discoverStores(projectRoot) {
@@ -324,7 +329,7 @@ function discoverStores(projectRoot) {
         hasKey: fs.existsSync(keyPath),
         artifacts: listDownloadArtifacts(storePath, certName),
         relativeCert: relativeCertPath(entry.name, certName),
-        signedByRoot: signedByRootCa(rootMetadata, metadata),
+        signedByRoot: signedByRootCa(rootCertPath, certPath),
         metadata,
       };
     });
@@ -353,13 +358,31 @@ function certificateFileNames(certName) {
     `${certName}.crt`,
     `${certName}.pem`,
     `${certName}-fullchain.pem`,
+    `${certName}-server.pem`,
     `${certName}.p12`,
     `${certName}-extensions.cnf`,
   ];
 }
 
+function withStoreLock(storePath, action, movedStore = null) {
+  const lock = path.join(storePath, ".write-lock");
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code === "EEXIST") throw httpError(409, "Certificate store is locked");
+    throw error;
+  }
+  try {
+    return action();
+  } finally {
+    const movedLock = movedStore && path.join(movedStore, ".write-lock");
+    fs.rmdirSync(movedLock && fs.existsSync(movedLock) ? movedLock : lock);
+  }
+}
+
 function deleteCertificate(projectRoot, storeName, certName) {
   validateSafeName(certName, "Certificate name");
+  if (certName === storeName) throw httpError(400, "Use the Root CA action for this name");
   const storePath = getStorePath(projectRoot, storeName);
   const certPath = path.join(storePath, `${certName}.crt`);
   const keyPath = path.join(storePath, `${certName}.key`);
@@ -368,26 +391,30 @@ function deleteCertificate(projectRoot, storeName, certName) {
     throw new Error(`Certificate '${certName}' was not found in '${storeName}'`);
   }
 
-  const removed = [];
-
-  for (const fileName of certificateFileNames(certName)) {
-    const filePath = path.join(storePath, fileName);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-      removed.push(fileName);
+  return withStoreLock(storePath, () => {
+    const removed = [];
+    for (const fileName of certificateFileNames(certName)) {
+      const filePath = path.join(storePath, fileName);
+      if (fs.lstatSync(filePath, { throwIfNoEntry: false })) {
+        fs.unlinkSync(filePath);
+        removed.push(fileName);
+      }
     }
-  }
-
-  return {
-    storeName,
-    certName,
-    removed,
-  };
+    return { storeName, certName, removed };
+  });
 }
 
 function deleteStore(projectRoot, storeName) {
   const storePath = getStorePath(projectRoot, storeName);
-  fs.rmSync(storePath, { recursive: true, force: true });
+  const tombstone = fs.mkdtempSync(path.join(path.dirname(storePath), ".deleted-"));
+  try {
+    withStoreLock(storePath, () => {
+      // Remove the public store path in one step while the lock is held.
+      fs.renameSync(storePath, path.join(tombstone, storeName));
+    }, path.join(tombstone, storeName));
+  } finally {
+    fs.rmSync(tombstone, { recursive: true, force: true });
+  }
 
   return {
     storeName,
@@ -503,8 +530,8 @@ function buildReuseConfig(projectRoot, storeName, certDefaults = {}) {
       KEY_SIZE: leafKeySize,
       SIGNATURE_DIGEST: certDefaults.SIGNATURE_DIGEST || "auto",
       FORCE_REGENERATE: "no",
-      EXPORT_P12: certDefaults.EXPORT_P12 || "yes",
-      P12_PASSWORD: certDefaults.P12_PASSWORD || "changeit",
+      EXPORT_P12: certDefaults.EXPORT_P12 || "no",
+      P12_PASSWORD: "",
     },
     encryptedKey: isKeyEncrypted(rootKey),
     rootKey: rootKeyInfo,
@@ -523,6 +550,7 @@ module.exports = {
   certificateFileNames,
   getCertsRoot,
   getStorePath,
+  withStoreLock,
   httpError,
   validateSafeName,
 };

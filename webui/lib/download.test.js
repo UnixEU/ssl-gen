@@ -149,6 +149,7 @@ test("discoverStores reports artifacts, relative path, and fingerprint", () => {
   assert.deepEqual(stores[0].artifacts, {
     crt: true,
     fullchain: false,
+    server: false,
     p12: false,
     key: true,
   });

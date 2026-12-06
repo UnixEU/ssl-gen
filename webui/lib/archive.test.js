@@ -39,7 +39,7 @@ function addStore(projectRoot, storeName) {
     `/CN=${storeName}`,
   ]);
   fs.writeFileSync(path.join(storePath, "leaf.crt"), fs.readFileSync(certPath));
-  fs.writeFileSync(path.join(storePath, "leaf.key"), `KEY ${storeName}\n`);
+  fs.copyFileSync(keyPath, path.join(storePath, "leaf.key"));
   fs.writeFileSync(path.join(storePath, "leaf.pem"), "LEAF PEM\n");
   fs.writeFileSync(path.join(storePath, "leaf-fullchain.pem"), "LEAF CHAIN\n");
   fs.writeFileSync(path.join(storePath, "leaf.p12"), "P12_PASSWORD=changeit\n");
@@ -282,7 +282,7 @@ test("encrypted export round-trips without putting the passphrase in the manifes
   });
 
   assert.equal(archive.fileName, "ssl-gen-alpha-ca-leaf.tar.gz.enc");
-  assert.equal(archive.data.subarray(0, 8).toString("ascii"), "Salted__");
+  assert.equal(archive.data.subarray(0, 8).toString("ascii"), "SSLGEN01");
   assert.equal(archive.data.includes(Buffer.from("KEY alpha-ca")), false);
   assert.equal(archive.data.includes(Buffer.from(passphrase)), false);
   assertNoSecrets(archive.manifest);
@@ -298,10 +298,25 @@ test("encrypted export round-trips without putting the passphrase in the manifes
     /decrypt/,
   );
 
+  const damaged = Buffer.from(archive.data);
+  damaged[damaged.length - 17] ^= 1;
+  expectStatus(() => previewImport(projectRoot, damaged, { passphrase }), 400, /authenticate/);
+
   const preview = previewImport(projectRoot, archive.data, { passphrase });
   assert.equal(preview.encrypted, true);
   assert.equal(preview.files.some((file) => file.secret && file.fileName === "leaf.key"), true);
   assertNoSecrets(preview.manifest);
+});
+
+test("legacy OpenSSL-encrypted backups remain readable", () => {
+  const { projectRoot } = makeProject();
+  const data = exportArchive(projectRoot, { scope: "all" }).data;
+  const legacy = execFileSync("openssl", [
+    "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:TEST_ARCHIVE_PASSWORD",
+  ], { input: data, env: { ...process.env, TEST_ARCHIVE_PASSWORD: "legacy-password" } });
+  const result = previewImport(projectRoot, legacy, { passphrase: "legacy-password" });
+  assert.equal(result.encrypted, true);
+  assert.ok(result.files.length > 0);
 });
 
 test("preview is a dry run and import refreshes a public store", () => {
@@ -349,11 +364,12 @@ test("conflict policies skip, rename, and overwrite", () => {
   const skipped = applyImport(destination, archive.data, { policy: "skip" });
   assert.equal(fs.readFileSync(path.join(storePath, "leaf.crt"), "utf8"), "KEEP LEAF\n");
   assert.equal(skipped.summary.skip >= 2, true);
-  assert.equal(fs.readFileSync(path.join(storePath, "leaf.pem"), "utf8"), "LEAF PEM\n");
+  assert.equal(fs.existsSync(path.join(storePath, "leaf.pem")), false);
 
   const renamed = applyImport(destination, archive.data, { policy: "rename" });
   assert.equal(fs.readFileSync(path.join(storePath, "leaf.crt"), "utf8"), "KEEP LEAF\n");
   assert.equal(fs.existsSync(path.join(storePath, "leaf-imported.crt")), true);
+  assert.equal(fs.existsSync(path.join(storePath, "leaf-imported.key")), true);
   assert.equal(renamed.files.some((file) => file.destination === "leaf-imported.crt"), true);
 
   expectStatus(
@@ -369,6 +385,17 @@ test("conflict policies skip, rename, and overwrite", () => {
   assert.equal(keyMode, 0o600);
   const certMode = fs.statSync(path.join(storePath, "leaf.crt")).mode & 0o777;
   assert.equal(certMode, 0o644);
+});
+
+test("import refuses mismatched certificate and private key before creating a store", () => {
+  const { alpha, beta } = makeProject();
+  const destination = fs.mkdtempSync(path.join(os.tmpdir(), "ssl-gen-mismatched-"));
+  const archive = packArchive([
+    { name: "alpha-ca/leaf.crt", data: fs.readFileSync(path.join(alpha.storePath, "leaf.crt")) },
+    { name: "alpha-ca/leaf.key", data: fs.readFileSync(path.join(beta.storePath, "leaf.key")) },
+  ]);
+  expectStatus(() => applyImport(destination, archive), 400, /do not match/);
+  assert.equal(fs.existsSync(path.join(destination, "certs")), false);
 });
 
 test("import rejects traversal, links, and files outside the whitelist", () => {

@@ -9,6 +9,7 @@ function runScript(scriptPath, options = {}) {
     env = process.env,
     args = [],
     cwd = path.dirname(scriptPath),
+    secretInput = null,
   } = options;
 
   return new Promise((resolve, reject) => {
@@ -18,7 +19,14 @@ function runScript(scriptPath, options = {}) {
     const child = spawn("/bin/sh", [scriptPath, ...args], {
       cwd,
       env,
+      stdio: secretInput === null ? ["ignore", "pipe", "pipe"] :
+        ["ignore", "pipe", "pipe", "pipe"],
     });
+    if (secretInput !== null) {
+      // The script may exit during validation before it can read the pipe.
+      child.stdio[3].on("error", () => {});
+      child.stdio[3].end(secretInput);
+    }
 
     child.stdout.on("data", (chunk) => {
       chunks.push(chunk);

@@ -4,20 +4,15 @@ services:
     working_dir: /project
     volumes:
       - ./:/project
-    env_file:
-      - path: .env
-        required: false
 
   webui:
     build: ./webui
     ports:
-      - "${WEBUI_BIND:-127.0.0.1}:${WEBUI_PORT:-8443}:8443"
+      - "127.0.0.1:${WEBUI_PORT:-8443}:8443"
     volumes:
       - ./:/project
-    env_file:
-      - path: .env
-        required: false
     environment:
       PROJECT_ROOT: /project
       WEBUI_INTERNAL_PORT: "8443"
+      WEBUI_INTERNAL_BIND: "0.0.0.0"
     restart: unless-stopped

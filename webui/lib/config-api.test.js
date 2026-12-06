@@ -88,7 +88,7 @@ test("config falls back to .env.example and does not create .env", async () => {
 
 test("a partial .env overlays only the keys it contains", async () => {
   const envPath = path.join(projectRoot, ".env");
-  const original = "ROOT_CA_NAME=UnixEURootCA\nROOT_CA_COMMON_NAME=Kept Subject\n";
+  const original = "ROOT_CA_NAME=UnixEURootCA\nROOT_CA_COMMON_NAME=Kept Subject\nROOT_CA_PASSPHRASE=placeholder-secret\n";
   fs.writeFileSync(envPath, original);
 
   const response = await request("GET", "/api/config");
@@ -96,7 +96,9 @@ test("a partial .env overlays only the keys it contains", async () => {
   assert.equal(response.json.values.ROOT_CA_NAME, "UnixEURootCA");
   assert.equal(response.json.values.ROOT_CA_COMMON_NAME, "Kept Subject");
   assert.equal(response.json.values.CERT_NAME, response.json.defaults.CERT_NAME);
-  assert.equal(response.json.values.P12_PASSWORD, response.json.defaults.P12_PASSWORD);
+  assert.equal("P12_PASSWORD" in response.json.defaults, false);
+  assert.equal("ROOT_CA_PASSPHRASE" in response.json.values, false);
+  assert.equal(response.json.secretsConfigured.ROOT_CA_PASSPHRASE, true);
   assert.equal(response.json.defaults.ROOT_CA_NAME, "my-root-ca");
   assert.equal(fs.readFileSync(envPath, "utf8"), original);
 });
@@ -139,6 +141,7 @@ test("generate writes .env only when save is explicitly true", async () => {
   const omitted = await request("POST", "/api/generate", { values });
   assert.equal(omitted.status, 200);
   assert.equal(omitted.json.success, true);
+  assert.doesNotMatch(omitted.json.output, /s3cret-pass|secret-p12/);
   assert.equal(fs.readFileSync(envPath, "utf8"), original);
   assert.equal(fs.existsSync(path.join(projectRoot, ".env.run")), false);
 

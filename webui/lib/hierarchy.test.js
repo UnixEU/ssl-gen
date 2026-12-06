@@ -10,21 +10,6 @@ function openssl(args, cwd) {
   execFileSync("openssl", args, { cwd, stdio: "ignore" });
 }
 
-test("signedByRootCa compares normalized issuer and subject names", () => {
-  const root = { subject: "CN = Hierarchy Root, O = UnixEU" };
-  assert.equal(
-    signedByRootCa(root, { issuer: "CN = Hierarchy Root, O = UnixEU" }),
-    true,
-  );
-  assert.equal(
-    signedByRootCa(root, { issuer: "issuer=CN=Hierarchy Root,O=UnixEU" }),
-    true,
-  );
-  assert.equal(signedByRootCa(root, { issuer: "CN = Someone Else, O = UnixEU" }), false);
-  assert.equal(signedByRootCa(root, null), false);
-  assert.equal(signedByRootCa(null, { issuer: "CN = Hierarchy Root" }), false);
-});
-
 test("discoverStores places signed certificates under their Root CA", () => {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ssl-gen-hierarchy-"));
   const storeName = "hierarchy-ca";
@@ -104,7 +89,7 @@ test("discoverStores places signed certificates under their Root CA", () => {
       "-days",
       "5",
       "-subj",
-      "/CN=Stranger",
+      "/CN=Hierarchy Root/O=UnixEU",
     ],
     storePath,
   );
@@ -121,7 +106,8 @@ test("discoverStores places signed certificates under their Root CA", () => {
   assert.equal(byName["api-local"].metadata.commonName, "api.localhost");
   assert.match(byName["api-local"].metadata.issuer, /Hierarchy Root/);
   assert.equal(byName.stranger.signedByRoot, false);
-  assert.equal(byName.stranger.metadata.commonName, "Stranger");
+  assert.equal(byName.stranger.metadata.commonName, "Hierarchy Root");
+  assert.equal(signedByRootCa(path.join(storePath, "stranger.crt"), path.join(storePath, "api-local.crt")), false);
   assert.equal(byName.notes.signedByRoot, false);
   assert.equal(byName.notes.metadata, null);
 

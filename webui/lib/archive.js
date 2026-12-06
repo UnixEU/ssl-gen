@@ -1,4 +1,7 @@
 const fs = require("fs");
+const {
+  createCipheriv, createDecipheriv, createPrivateKey, randomBytes, scryptSync, X509Certificate,
+} = require("node:crypto");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const {
@@ -17,6 +20,7 @@ const SCOPES = new Set(["all", "store", "root", "certificate", "selection"]);
 const SELECTION_SCOPES = new Set(["store", "root", "certificate"]);
 const ALLOWED_EXTENSIONS = new Set([".crt", ".key", ".csr", ".pem", ".p12", ".cnf"]);
 const FILE_SUFFIXES = [
+  "-server.pem",
   "-fullchain.pem",
   "-extensions.cnf",
   ".crt",
@@ -29,6 +33,7 @@ const FILE_SUFFIXES = [
 const TYPE_FILE = new Set([0, 48]);
 const TYPE_DIR = 53;
 const OPENSSL_MAGIC = Buffer.from("Salted__");
+const ARCHIVE_V1 = Buffer.from("SSLGEN01");
 
 function isSecretFile(fileName) {
   return fileName.endsWith(".key") || fileName.endsWith(".p12");
@@ -379,13 +384,13 @@ function archiveFileName(options, encrypted) {
   return `${base}${suffix}`;
 }
 
-function opensslCipher(input, passphrase, decrypt) {
+function decryptLegacyArchive(input, passphrase) {
   try {
     return execFileSync(
       "openssl",
       [
         "enc",
-        decrypt ? "-d" : "-e",
+        "-d",
         "-aes-256-cbc",
         "-pbkdf2",
         "-salt",
@@ -406,10 +411,35 @@ function opensslCipher(input, passphrase, decrypt) {
   } catch {
     throw httpError(
       400,
-      decrypt
-        ? "Could not decrypt the archive. Check the passphrase."
-        : "Could not encrypt the archive",
+      "Could not decrypt the archive. Check the passphrase.",
     );
+  }
+}
+
+function encryptArchive(data, passphrase) {
+  const salt = randomBytes(16);
+  const nonce = randomBytes(12);
+  const header = Buffer.concat([ARCHIVE_V1, salt, nonce]);
+  const cipher = createCipheriv("aes-256-gcm", scryptSync(passphrase, salt, 32), nonce);
+  cipher.setAAD(header);
+  const ciphertext = Buffer.concat([cipher.update(data), cipher.final()]);
+  return Buffer.concat([header, ciphertext, cipher.getAuthTag()]);
+}
+
+function decryptArchive(data, passphrase) {
+  if (data.subarray(0, OPENSSL_MAGIC.length).equals(OPENSSL_MAGIC)) {
+    return decryptLegacyArchive(data, passphrase);
+  }
+  try {
+    const salt = data.subarray(8, 24);
+    const nonce = data.subarray(24, 36);
+    if (data.length < 52) throw new Error("Truncated archive");
+    const decipher = createDecipheriv("aes-256-gcm", scryptSync(passphrase, salt, 32), nonce);
+    decipher.setAAD(data.subarray(0, 36));
+    decipher.setAuthTag(data.subarray(-16));
+    return Buffer.concat([decipher.update(data.subarray(36, -16)), decipher.final()]);
+  } catch {
+    throw httpError(400, "Could not decrypt and authenticate the archive");
   }
 }
 
@@ -474,7 +504,7 @@ function exportArchive(projectRoot, options = {}) {
   }
 
   if (encrypt) {
-    data = opensslCipher(data, passphrase, false);
+    data = encryptArchive(data, passphrase);
   }
 
   return {
@@ -490,7 +520,8 @@ function exportArchive(projectRoot, options = {}) {
 }
 
 function isEncrypted(buffer) {
-  return buffer.length >= OPENSSL_MAGIC.length && buffer.subarray(0, OPENSSL_MAGIC.length).equals(OPENSSL_MAGIC);
+  return buffer.subarray(0, OPENSSL_MAGIC.length).equals(OPENSSL_MAGIC) ||
+    buffer.subarray(0, ARCHIVE_V1.length).equals(ARCHIVE_V1);
 }
 
 function openArchive(buffer, passphrase) {
@@ -510,7 +541,7 @@ function openArchive(buffer, passphrase) {
     throw httpError(400, "A passphrase was provided, but this archive is not encrypted.");
   }
 
-  const payload = encrypted ? opensslCipher(buffer, secret, true) : buffer;
+  const payload = encrypted ? decryptArchive(buffer, secret) : buffer;
   try {
     return {
       encrypted,
@@ -659,29 +690,17 @@ function occupyingFile(storeReal, fileName) {
   return true;
 }
 
-function destinationName(storeReal, fileName, reserved) {
-  const parts = splitFileName(fileName);
-  if (!parts) {
-    throw httpError(400, "Archive contains a file type that is not allowed");
-  }
-
-  const occupied = (candidate) =>
-    reserved.has(candidate) || occupyingFile(storeReal, candidate);
-
-  if (!occupied(fileName)) {
-    return fileName;
-  }
-
+function importedBase(storeReal, base, reserved) {
   for (let index = 1; index < 1000; index += 1) {
     const suffix = index === 1 ? "-imported" : `-imported-${index}`;
-    const candidate = `${parts.base}${suffix}${parts.suffix}`;
-    assertSegment(candidate, "File name");
-    if (!occupied(candidate)) {
-      return candidate;
-    }
+    const candidate = base + suffix;
+    assertSegment(candidate, "Certificate name");
+    if (FILE_SUFFIXES.every((extension) => {
+      const file = candidate + extension;
+      return !reserved.has(file) && !occupyingFile(storeReal, file);
+    })) return candidate;
   }
-
-  throw httpError(409, "Could not find a free file name for import");
+  throw httpError(409, "Could not find a free name for the imported certificate");
 }
 
 function locateStore(projectRoot, storeName, create) {
@@ -729,6 +748,44 @@ function locateStore(projectRoot, storeName, create) {
   return storeReal;
 }
 
+function verifyImportedKeyPair(group, storeReal, base, existing, renamed) {
+  const incomingCert = group.find(({ fileName }) => fileName === base + ".crt");
+  const incomingKey = group.find(({ fileName }) => fileName === base + ".key");
+  if (!incomingCert && !incomingKey) return;
+
+  const onDisk = (extension) => {
+    const name = base + extension;
+    return !renamed && existing.has(name) ? readRegularFile(storeReal, name) : null;
+  };
+  const certData = incomingCert?.data ?? onDisk(".crt");
+  const keyData = incomingKey?.data ?? onDisk(".key");
+  if (!certData || !keyData) return;
+
+  let cert;
+  try {
+    cert = new X509Certificate(certData);
+  } catch {
+    // Older stores may include opaque material. A verified pair requires an X.509 certificate.
+    return;
+  }
+  if (/ENCRYPTED/.test(keyData.toString("utf8"))) {
+    if (!incomingKey && incomingCert) {
+      const currentCert = onDisk(".crt");
+      if (!currentCert || !currentCert.equals(certData)) {
+        throw httpError(409, "Import the matching private key with the replacement certificate");
+      }
+    }
+    return;
+  }
+  let matches = false;
+  try {
+    matches = cert.checkPrivateKey(createPrivateKey(keyData));
+  } catch {
+    // The pair is invalid if the private key cannot be parsed.
+  }
+  if (!matches) throw httpError(400, `Certificate and private key do not match for ${base}`);
+}
+
 function classifyArchive(projectRoot, buffer, options, createDirs) {
   const policy = options.policy || "skip";
   if (!POLICIES.has(policy)) {
@@ -764,44 +821,49 @@ function classifyArchive(projectRoot, buffer, options, createDirs) {
   }
 
   const manifest = publicManifest(readManifest(manifestEntry));
-  const reservedByStore = new Map();
-  const files = accepted.map((entry) => {
-    const storeReal = locateStore(projectRoot, entry.store, createDirs);
-    if (!reservedByStore.has(entry.store)) {
-      reservedByStore.set(entry.store, new Set());
-    }
-    const reserved = reservedByStore.get(entry.store);
-    const exists = occupyingFile(storeReal, entry.fileName);
-    let action = "create";
-    let destination = entry.fileName;
+  const stores = new Map();
+  for (const entry of accepted) {
+    if (!stores.has(entry.store)) stores.set(entry.store, new Map());
+    const groups = stores.get(entry.store);
+    const base = logicalName(entry.fileName);
+    if (!groups.has(base)) groups.set(base, []);
+    groups.get(base).push(entry);
+  }
 
-    if (exists || reserved.has(entry.fileName)) {
-      if (policy === "skip") {
-        action = "skip";
-      } else if (policy === "overwrite") {
-        action = "overwrite";
-      } else {
-        action = "rename";
-        destination = destinationName(storeReal, entry.fileName, reserved);
+  const files = [];
+  for (const [store, groups] of stores) {
+    const storeReal = locateStore(projectRoot, store, createDirs);
+    const reserved = new Set([...groups.values()].flat().map((entry) => entry.fileName));
+    for (const [base, group] of groups) {
+      // Validate every incoming destination, even if a different artifact conflicts.
+      const existing = new Set(FILE_SUFFIXES.map((suffix) => base + suffix)
+        .filter((name) => occupyingFile(storeReal, name)));
+      let nextBase = base;
+      const conflict = existing.size > 0;
+      const skip = conflict && (policy === "skip" || (policy === "rename" && base === store));
+      if (conflict && policy === "rename" && !skip) {
+        nextBase = importedBase(storeReal, base, reserved);
+      }
+      if (!skip) verifyImportedKeyPair(group, storeReal, base, existing, nextBase !== base);
+
+      for (const entry of group) {
+        const destination = nextBase + splitFileName(entry.fileName).suffix;
+        reserved.add(destination);
+        files.push({
+          path: entry.archivePath,
+          store,
+          fileName: entry.fileName,
+          destination,
+          action: skip ? "skip" : nextBase !== base ? "rename" :
+            existing.has(destination) ? "overwrite" : "create",
+          bytes: entry.data.length,
+          notAfter: notAfterFor(manifest, store, entry.fileName),
+          secret: isSecretFile(entry.fileName),
+          data: entry.data,
+        });
       }
     }
-
-    if (action !== "skip") {
-      reserved.add(destination);
-    }
-
-    return {
-      path: entry.archivePath,
-      store: entry.store,
-      fileName: entry.fileName,
-      destination,
-      action,
-      bytes: entry.data.length,
-      notAfter: notAfterFor(manifest, entry.store, entry.fileName),
-      secret: isSecretFile(entry.fileName),
-      data: entry.data,
-    };
-  });
+  }
 
   return {
     encrypted: opened.encrypted,
@@ -844,42 +906,6 @@ function previewImport(projectRoot, buffer, options = {}) {
   return presentPlan(classifyArchive(projectRoot, buffer, options, false));
 }
 
-function writeImportedFile(storeReal, fileName, data, overwrite) {
-  assertSegment(fileName, "File name");
-  const filePath = path.join(storeReal, fileName);
-  if (path.dirname(filePath) !== storeReal) {
-    throw httpError(400, "Archive entry escapes the certificate store");
-  }
-
-  const mode = modeFor(fileName);
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_NOFOLLOW |
-    (overwrite ? fs.constants.O_TRUNC : fs.constants.O_EXCL);
-  let handle;
-  try {
-    handle = fs.openSync(filePath, flags, mode);
-  } catch (error) {
-    if (error.code === "ELOOP" || error.code === "EEXIST") {
-      throw httpError(400, "Archive entry escapes the certificate store");
-    }
-    throw error;
-  }
-  try {
-    fs.writeSync(handle, data);
-    fs.fchmodSync(handle, mode);
-  } finally {
-    fs.closeSync(handle);
-  }
-
-  const fileReal = fs.realpathSync(filePath);
-  if (path.dirname(fileReal) !== storeReal || path.basename(fileReal) !== fileName) {
-    fs.rmSync(filePath, { force: true });
-    throw httpError(400, "Archive entry escapes the certificate store");
-  }
-}
-
 function applyImport(projectRoot, buffer, options = {}) {
   const plan = classifyArchive(projectRoot, buffer, options, false);
   const needsConfirm = plan.files.some((file) => file.action === "overwrite");
@@ -887,12 +913,56 @@ function applyImport(projectRoot, buffer, options = {}) {
     throw httpError(400, "Overwrite requires confirmation");
   }
 
-  for (const file of plan.files) {
-    if (file.action === "skip") {
-      continue;
+  const stages = new Map();
+  const published = [];
+  let safeToClean = true;
+  try {
+    for (const file of plan.files) {
+      if (file.action === "skip") continue;
+      const storeReal = locateStore(projectRoot, file.store, true);
+      if (!stages.has(storeReal)) {
+        const lock = path.join(storeReal, ".write-lock");
+        try {
+          fs.mkdirSync(lock, { mode: 0o700 });
+        } catch (error) {
+          if (error.code === "EEXIST") throw httpError(409, "Certificate store is locked");
+          throw error;
+        }
+        stages.set(storeReal, lock);
+      }
+      const lock = stages.get(storeReal);
+      const stagedPath = path.join(lock, "new-" + file.destination);
+      fs.writeFileSync(stagedPath, file.data, { flag: "wx", mode: 0o600 });
+      fs.chmodSync(stagedPath, modeFor(file.fileName));
     }
-    const storeReal = locateStore(projectRoot, file.store, true);
-    writeImportedFile(storeReal, file.destination, file.data, file.action === "overwrite");
+
+    for (const file of plan.files) {
+      if (file.action === "skip") continue;
+      const storeReal = locateStore(projectRoot, file.store, false);
+      const lock = stages.get(storeReal);
+      const destination = path.join(storeReal, file.destination);
+      const exists = occupyingFile(storeReal, file.destination);
+      if (exists !== (file.action === "overwrite")) {
+        throw httpError(409, "Certificate store changed during import");
+      }
+      const backup = exists ? path.join(lock, "old-" + file.destination) : null;
+      if (backup) fs.linkSync(destination, backup);
+      fs.writeFileSync(path.join(lock, "publishing-" + file.destination), "", { flag: "wx" });
+      fs.renameSync(path.join(lock, "new-" + file.destination), destination);
+      published.push({ destination, backup });
+    }
+  } catch (error) {
+    safeToClean = false;
+    for (const { destination, backup } of published.reverse()) {
+      if (backup) fs.renameSync(backup, destination);
+      else fs.unlinkSync(destination);
+    }
+    safeToClean = true;
+    throw error;
+  } finally {
+    if (safeToClean) {
+      for (const lock of stages.values()) fs.rmSync(lock, { recursive: true, force: true });
+    }
   }
 
   const result = presentPlan(plan);

@@ -1,4 +1,5 @@
 const fs = require("fs");
+const path = require("node:path");
 
 const ENV_KEYS = [
   "ROOT_CA_NAME",
@@ -268,14 +269,38 @@ function serializeEnvFile(values) {
   return `${lines.join("\n")}\n`;
 }
 
+const SECRET_FIELDS = ["ROOT_CA_PASSPHRASE", "P12_PASSWORD"];
+
+function publicConfig(values) {
+  const { ROOT_CA_PASSPHRASE, P12_PASSWORD, ...publicValues } = values;
+  return publicValues;
+}
+
+function secretStatus(values) {
+  return Object.fromEntries(SECRET_FIELDS.map((key) => [key, Boolean(values[key])]));
+}
+
 function writeEnvFile(envPath, values) {
   const content = serializeEnvFile(values);
-  fs.writeFileSync(envPath, content, "utf8");
+  const temporary = fs.mkdtempSync(envPath + ".tmp-");
+  const staged = path.join(temporary, "config");
+  try {
+    fs.writeFileSync(staged, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(staged, envPath);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
   return content;
 }
 
 function validateConfig(values) {
   const errors = [];
+  for (const key of ENV_KEYS) {
+    if (values[key] != null && (typeof values[key] !== "string" || /[\r\n\0]/.test(values[key]))) {
+      errors.push(`${key} must be a single line of text`);
+    }
+  }
+  if (errors.length) return errors;
 
   const requireValue = (key, label) => {
     if (!trim(values[key] ?? "")) {
@@ -285,7 +310,7 @@ function validateConfig(values) {
 
   const safeName = (key, label) => {
     const value = values[key] ?? "";
-    if (value && !/^[a-zA-Z0-9._-]+$/.test(value)) {
+    if (value && !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(value)) {
       errors.push(
         `${label} may only contain letters, numbers, dots, underscores, and hyphens`,
       );
@@ -313,6 +338,12 @@ function validateConfig(values) {
 
   safeName("ROOT_CA_NAME", "ROOT_CA_NAME");
   safeName("CERT_NAME", "CERT_NAME");
+  if (values.CERT_NAME === values.ROOT_CA_NAME) {
+    errors.push("Certificate name must differ from the Root CA name");
+  }
+  if (/(?:-server|-fullchain)$/.test(values.CERT_NAME ?? "")) {
+    errors.push("Certificate name uses a reserved bundle suffix");
+  }
   country("ROOT_CA_COUNTRY", "ROOT_CA_COUNTRY");
   country("CERT_COUNTRY", "CERT_COUNTRY");
   positiveInt("ROOT_CA_VALIDITY_DAYS", "ROOT_CA_VALIDITY_DAYS");
@@ -384,6 +415,8 @@ module.exports = {
   readEnvFile,
   readMergedEnv,
   writeEnvFile,
+  publicConfig,
+  secretStatus,
   validateConfig,
   keySizeError,
 };

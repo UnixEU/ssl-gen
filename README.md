@@ -123,8 +123,8 @@ All settings live in `.env`. File and folder names are taken directly from `ROOT
 |----------|---------|-------------|
 | `SIGNATURE_DIGEST` | `auto` | `auto`, `sha256`, `sha384`, or `sha512`. `auto` matches the Root CA key |
 | `FORCE_REGENERATE` | `no` | Set to `yes` to overwrite an existing `CERT_NAME` |
-| `EXPORT_P12` | `yes` | Export a PKCS#12 (`.p12`) bundle |
-| `P12_PASSWORD` | `changeit` | Password for the exported `.p12` file |
+| `EXPORT_P12` | `no` | Export a PKCS#12 (`.p12`) bundle |
+| `P12_PASSWORD` | blank | Required when exporting a new `.p12` bundle |
 
 ### Web UI Settings
 
@@ -163,8 +163,8 @@ KEY_SIZE=384
 
 SIGNATURE_DIGEST=auto
 FORCE_REGENERATE=no
-EXPORT_P12=yes
-P12_PASSWORD=changeit
+EXPORT_P12=no
+P12_PASSWORD=
 
 WEBUI_BIND=127.0.0.1
 WEBUI_PORT=8443
@@ -305,6 +305,7 @@ Screen recordings and screenshots — TAR export and import, hierarchy, presets,
 On the Certificates page, or from a node on Hierarchy, download the files that exist for a Root CA or a signed certificate:
 
 - `.crt` — the public certificate
+- **Server bundle** — `<name>-server.pem`, containing the leaf and its intermediate if configured.
 - **Full chain** — `<name>-fullchain.pem`, when the generator wrote one
 - `.p12` — the PKCS#12 bundle, when `EXPORT_P12` produced one
 - `.key` — the private key, after you confirm the prompt
@@ -327,17 +328,17 @@ Public files are the `.crt`, `.csr`, `.pem`, full chain, and extensions file whe
 
 Exports include `manifest.json` at the top of the archive. It records `exportedAt`, the scope (`store`, `root`, `certificate`, `selection`, or `all`), the store and certificate name when those apply, and one entry per name with its file paths and `notAfter`. A selection also lists each chosen item. Passphrases and PKCS#12 passwords stay out of it. When an imported archive contains `manifest.json`, import uses it for names and expiry and leaves that file out of `./certs`.
 
-**Encrypt with OpenSSL AES-256** is optional. The download is then named `.tar.gz.enc`, and import asks for that passphrase. The passphrase is used for that download only.
+**Encrypt with AES-256-GCM** is optional. The download is then named `.tar.gz.enc`, and import asks for that passphrase. The passphrase is used for that download only. Earlier OpenSSL-encrypted backups can still be imported.
 
 **Import** takes a `.tar`, `.tar.gz`, or encrypted archive from this UI. Pick the file you want. Preview it first. Extraction stays inside `./certs/<store>/`. When a file is already there, choose:
 
-- **Skip** — leave the existing file. This is the default.
-- **Rename** — write the incoming file beside it, with an `-imported` suffix.
-- **Overwrite** — replace the existing file. Confirm **Replace existing files in ./certs** before the import runs.
+- **Skip** — keep the existing certificate set. This is the default.
+- **Rename** — write incoming leaf artifacts with a shared `-imported` suffix. Existing Root CA artifacts stay in place.
+- **Overwrite** — replace the supplied artifacts. Confirm **Replace existing files in ./certs** before the import runs.
 
 ### Hierarchy
 
-Open **Hierarchy** and select a Root CA. The page draws that CA above the certificates stored in `./certs/<ROOT_CA_NAME>/`. A solid line means the certificate issuer matches the selected Root CA. A dashed line means the issuer is different. Click a node for the same details and downloads as the Certificates page.
+Open **Hierarchy** and select a Root CA. The page draws that CA above the certificates stored in `./certs/<ROOT_CA_NAME>/`. A solid line means the certificate signature verifies against the selected Root CA. A dashed line means the relationship could not be verified. Click a node for the same details and downloads as the Certificates page.
 
 ### Generate presets and Trust Guide
 
@@ -359,7 +360,7 @@ The Certificates page filters the list by name, subject, or SAN.
 
 From a certificate on the Certificates page, the dashboard, or the detail dialog:
 
-- **Info** shows OpenSSL-style fields for the `.crt` and, when `<name>-fullchain.pem` is present, each certificate in that file: subject, issuer, SANs, validity, serial, SHA-1 and SHA-256 fingerprints, key type, curve or size, signature algorithm, and basic constraints, key usage, and extended key usage. The chain is marked incomplete when the last certificate is not self-signed, and the order is marked wrong when an issuer does not match the next subject or the file does not start with this certificate.
+- **Info** shows OpenSSL-style fields for the `.crt` and, when `<name>-fullchain.pem` is present, each certificate in that file: subject, issuer, SANs, validity, serial, SHA-1 and SHA-256 fingerprints, key type, curve or size, signature algorithm, and basic constraints, key usage, and extended key usage. The chain is marked incomplete when the last certificate is not self-signed, and the order is marked wrong when a signature does not verify against the next issuer or the file does not start with this certificate.
 - **Convert** turns one X.509 certificate between PEM and DER. An unencrypted PEM or DER private key can be converted as well. Download the result, save it in the same store (`name.der` / `name.pem`, or `name-key.der` / `name-key.pem` for a key), or both. An existing file is kept until you confirm overwrite. PKCS#12 and encrypted keys are refused here; change those passwords instead.
 - **Change password** rewrites a private key or `.p12` that is already in the store. The current password is required when one is set. An unencrypted key, or a file with an empty password, can take a new password with the current field left blank. Type the new password twice. An empty password cannot replace an empty password.
 
@@ -376,7 +377,7 @@ server {
     listen 443 ssl;
     server_name localhost;
 
-    ssl_certificate     /path/to/ssl-gen/certs/my-root-ca/my-local-cert-fullchain.pem;
+    ssl_certificate     /path/to/ssl-gen/certs/my-root-ca/my-local-cert-server.pem;
     ssl_certificate_key /path/to/ssl-gen/certs/my-root-ca/my-local-cert.key;
 }
 ```
@@ -399,7 +400,7 @@ import { createServer } from "https";
 createServer(
   {
     key: readFileSync("./certs/my-root-ca/my-local-cert.key"),
-    cert: readFileSync("./certs/my-root-ca/my-local-cert-fullchain.pem"),
+    cert: readFileSync("./certs/my-root-ca/my-local-cert-server.pem"),
   },
   (req, res) => res.end("ok"),
 ).listen(443);
@@ -414,14 +415,14 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 httpd = HTTPServer(("localhost", 443), SimpleHTTPRequestHandler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(
-    certfile="./certs/my-root-ca/my-local-cert-fullchain.pem",
+    certfile="./certs/my-root-ca/my-local-cert-server.pem",
     keyfile="./certs/my-root-ca/my-local-cert.key",
 )
 httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
 httpd.serve_forever()
 ```
 
-Use the `-fullchain.pem` file when a service expects the server certificate bundled with the Root CA.
+Use the `-server.pem` file to serve the leaf and its intermediate, if present. Install the Root CA on clients separately.
 
 ---
 
@@ -459,7 +460,7 @@ A TAR that includes private keys is a secrets backup. Treat it like a password-v
 - Root CA and server keys are stored in plain files on disk. Restrict filesystem access to `./certs/<ROOT_CA_NAME>/`.
 - Set `ROOT_CA_PASSPHRASE` to encrypt the Root CA private key. You will need it when signing new certificates.
 - Self-signed certificates are intended for **local development and testing**, not production use.
-- Do not commit `.env`, generated keys, or certificate archives to version control. The web UI listens on localhost (`WEBUI_BIND` must stay `127.0.0.1`) and has no login.
+- Do not commit `.env`, generated keys, or certificate archives to version control. The web UI listens on localhost (`WEBUI_BIND` must stay `127.0.0.1`) and requires a local browser session for private downloads and changes.
 - PEM/DER conversion and password changes stay inside `./certs` and refuse paths or symlinks that leave it. Passphrases go to OpenSSL through the environment, not command-line arguments. API responses and toasts report success or failure only. Converting a private key, or changing a `.key` or `.p12` password, rewrites secret material on disk. PKCS#12 bundles and encrypted keys are outside the converter.
 
 ---
@@ -492,3 +493,44 @@ CI runs the same tests on push and pull requests via GitHub Actions (`.github/wo
 | `Could not unlock existing Root CA key` | Set the correct `ROOT_CA_PASSPHRASE` for an encrypted CA |
 | Permission errors on output folder | Ensure the project directory is writable by Docker |
 | Browser still shows untrusted cert | Install the Root CA certificate in your system trust store |
+## Local PKI operations
+
+### Renewal and deployment verification
+
+Run the maintenance CLI from the repository root with Node.js 20+ and OpenSSL installed. `check` reports expiry for all stores by default and exits with status 1 when a check fails or a certificate is due within the configured window. To check a deployed certificate, pass its DNS name or IP and optionally its port.
+
+```sh
+node webui/certctl.js check --days 45
+node webui/certctl.js check my-root-ca my-local-cert --host app.example.test --port 443
+node webui/certctl.js renew my-root-ca my-local-cert
+node webui/certctl.js renew my-root-ca my-local-cert --apply
+```
+
+Select the target CA in `.env` before renewal. The first renewal command previews the existing SANs and the configured validity period. Applying generates and verifies the replacement before publishing it, then prints the location of the previous artifacts. Deploy the new certificate and matching key as a pair, reload the service, and run the deployment check. To roll back the service, redeploy the previous certificate and matching key from the reported `.previous.*` directory and reload. Keep that directory private.
+
+Use `<name>-server.pem` for the TLS server's certificate file. It contains the leaf and its intermediate when one is used. Install the Root CA separately on clients. Existing `<name>-fullchain.pem` consumers can continue to use that artifact, which includes the root.
+
+### Issuing with an offline root
+
+Keep the Root CA key on the offline machine. Copy the public Root CA certificate to `certs/<store>/<store>.crt`. Install one directly signed intermediate's PEM certificate and private key at `certs/<store>/.issuer/cert.pem` and `certs/<store>/.issuer/key.pem`. Restrict access to the private key. The intermediate must be a CA permitted to sign certificates, and the generator checks it against the public root. Back up the intermediate separately in your offline recovery procedure. Standard UI archive exports omit the hidden issuer directory.
+
+Set `ROOT_CA_NAME` to the store name. For an encrypted intermediate, enter its passphrase at the CLI prompt or in the signing passphrase field on the Generate form. For a scripted run, supply `SSL_GEN_CA_PASSPHRASE` from your secret manager. The UI can use a saved passphrase when the field is left blank. In Configuration, select **Remove saved password** and save to clear a stored value.
+
+To sign a service-owned key, have the service operator supply a PEM CSR. Review the requested identities with `openssl req -in service.csr -noout -verify -text`. Set the approved subject and SANs in `.env`, choose a dedicated `CERT_NAME`, and set `EXPORT_P12=no`. The generator verifies the CSR signature, uses the approved configuration for subject and SANs, and retains the service's public key in the issued certificate.
+
+```sh
+SSL_GEN_CSR=/path/to/service.csr sh scripts/generate-certs.sh
+```
+
+Return the server bundle to the service operator. The corresponding private key stays with the service. When using Docker, place the CSR in the mounted project directory and pass its container path with `docker compose run --rm -e SSL_GEN_CSR=/project/service.csr ssl-gen generate`.
+
+### Rotating a Root CA
+
+1. Create a separate store for the successor Root CA. Record its SHA-256 fingerprint and distribute the public root to clients through your existing trust installation channel.
+2. Keep both roots trusted during the transition. Reissue each service certificate from the successor CA or its intermediate. Deploy the new certificate and matching key as a pair.
+3. Check each deployed service and representative clients. Keep the retiring store and previous deployed artifacts through the rollback window.
+4. Remove the retiring root from each client trust store after dependencies migrate. Archive the old CA material offline according to your retention needs.
+
+### Recovering an interrupted write
+
+An abrupt process kill can leave a hidden `.write-lock`. Stop all writers and back up the store, including hidden files, before recovering it. If the published artifacts verify together, retain them. To revert an incomplete issuance, inspect the store's `.issuance.*` directory. For each file marked under `publishing/`, restore its counterpart from `old/` if present. A marked file with no counterpart under `old/` was newly created and can be removed. Import stages files in `.write-lock` and uses the equivalent `publishing-` and `old-` prefixes. Recheck the certificate, chain, and matching key before removing the stale lock. Use a known-good backup if verification fails.

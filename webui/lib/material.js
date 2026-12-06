@@ -1,12 +1,14 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
+const { isIP } = require("node:net");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const { parseKeyInfo, rootCaKeyWarning, leafKeyWarning } = require("./keys");
 const {
   getCertsRoot,
   getStorePath,
+  withStoreLock,
   httpError,
   readCertMetadata,
   validateSafeName,
@@ -22,6 +24,7 @@ const FILE_RESTS = [
   ".der",
   ".key",
   ".p12",
+  "-server.pem",
   "-fullchain.pem",
   "-fullchain.der",
   "-key.pem",
@@ -610,17 +613,6 @@ function splitDn(value) {
   return parts;
 }
 
-function normalizeDn(value = "") {
-  const cleaned = String(value)
-    .replace(/^(subject|issuer)=/i, "")
-    .trim();
-  return splitDn(cleaned)
-    .map((part) => part.trim().replace(/\s*=\s*/g, "=").replace(/\s+/g, " ").toLowerCase())
-    .filter(Boolean)
-    .sort()
-    .join(",");
-}
-
 function commonNameFromDn(value = "") {
   const match = String(value).match(/(?:^|,)\s*CN\s*=\s*([^,]+)/i);
   return match ? match[1].trim() : "";
@@ -671,6 +663,7 @@ function keyDescription(algorithm, bits, curve) {
 }
 
 function describeCertificateBuffer(buffer) {
+  const x509 = new crypto.X509Certificate(buffer);
   const inform = pemText(buffer) ? "PEM" : "DER";
   const text = runOpenssl(
     ["x509", "-inform", inform, "-noout", "-text", "-nameopt", "RFC2253"],
@@ -729,7 +722,8 @@ function describeCertificateBuffer(buffer) {
     basicConstraints,
     keyUsage,
     extendedKeyUsage,
-    selfSigned: Boolean(subject) && normalizeDn(subject) === normalizeDn(issuer),
+    selfSigned: x509.checkIssued(x509) && x509.verify(x509.publicKey),
+    x509,
     text: String(text).trim(),
   };
 }
@@ -763,7 +757,7 @@ function mergeMetadata(parsed, metadata) {
 }
 
 function publicCertificate(certificate) {
-  const copy = { ...certificate };
+  const { x509, ...copy } = certificate;
   if (String(copy.text || "").includes("PRIVATE KEY")) {
     copy.text = "";
   }
@@ -776,7 +770,8 @@ function analyzeChain(leaf, certificates) {
   for (let index = 0; index < certificates.length - 1; index += 1) {
     const current = certificates[index];
     const next = certificates[index + 1];
-    const matches = normalizeDn(current.issuer) === normalizeDn(next.subject);
+    const matches = next.x509.ca && current.x509.checkIssued(next.x509) &&
+      current.x509.verify(next.x509.publicKey);
     if (!matches) {
       orderWrong = true;
     }
@@ -804,7 +799,7 @@ function analyzeChain(leaf, certificates) {
     notes.push("The chain does not start with this certificate.");
   }
   if (links.some((link) => !link.matches)) {
-    notes.push("A certificate issuer does not match the next certificate's subject.");
+    notes.push("A certificate signature could not be verified against the next issuer.");
   }
   if (incomplete) {
     notes.push("The last certificate is not self-signed, so the chain is incomplete.");
@@ -827,7 +822,43 @@ function analyzeChain(leaf, certificates) {
   };
 }
 
-function inspectMaterial(projectRoot, storeName, certName = null) {
+function verifyStoredChain(filePath, rootPath, parts, hostname, isLeaf) {
+  const leaf = new crypto.X509Certificate(fs.readFileSync(filePath));
+  const root = new crypto.X509Certificate(fs.readFileSync(rootPath));
+  const intermediates = parts.filter((part) => {
+    const cert = new crypto.X509Certificate(part);
+    return cert.fingerprint256 !== leaf.fingerprint256 && cert.fingerprint256 !== root.fingerprint256;
+  });
+
+  const args = ["verify", "-check_ss_sig", "-trusted", rootPath];
+  if (isLeaf) args.push("-purpose", "sslserver");
+  const valid = withPrivateTemp((temp) => {
+    if (intermediates.length) {
+      const untrusted = path.join(temp, "intermediates.pem");
+      fs.writeFileSync(untrusted, Buffer.concat(intermediates));
+      args.push("-untrusted", untrusted);
+    }
+    try {
+      runOpenssl([...args, filePath]);
+      return true;
+    } catch (error) {
+      if (error.statusCode === 500) throw error;
+      return false;
+    }
+  });
+
+  return {
+    valid,
+    trustAnchor: root.fingerprint256,
+    hostnameMatches: hostname ? Boolean(isIP(hostname) ?
+      leaf.checkIP(hostname) : leaf.checkHost(hostname, { subject: "never" })) : null,
+  };
+}
+
+function inspectMaterial(projectRoot, storeName, certName = null, hostname = "") {
+  if (typeof hostname !== "string" || hostname.length > 253 || /[^a-zA-Z0-9.:-]/.test(hostname)) {
+    throw httpError(400, "Invalid hostname or IP address");
+  }
   if (certName) {
     assertSegment(certName, "Certificate name");
   }
@@ -859,7 +890,7 @@ function inspectMaterial(projectRoot, storeName, certName = null) {
       basicConstraints: "",
       keyUsage: "",
       extendedKeyUsage: "",
-      selfSigned: normalizeDn(metadata.subject) === normalizeDn(metadata.issuer),
+      selfSigned: null,
       text: "",
     };
   }
@@ -887,9 +918,10 @@ function inspectMaterial(projectRoot, storeName, certName = null) {
     }
   }
 
+  let parts = [];
   if (chainLocated) {
     try {
-      const parts = splitCertificates(fs.readFileSync(chainLocated.filePath));
+      parts = splitCertificates(fs.readFileSync(chainLocated.filePath));
       if (parts.length === 0) {
         throw httpError(400, "Full chain file has no certificates");
       }
@@ -919,6 +951,8 @@ function inspectMaterial(projectRoot, storeName, certName = null) {
     baseName: base,
     certificate,
     chain,
+    verification: verifyStoredChain(filePath,
+      readRegularFile(storeReal, `${storeName}.crt`).filePath, parts, hostname, Boolean(certName)),
   };
 }
 
@@ -1007,7 +1041,9 @@ function convertMaterial(projectRoot, options = {}) {
   const mode = classified.kind === "key" ? 0o600 : 0o644;
   let relativePath = null;
   if (wantsStore) {
-    writeStoreFile(storeReal, outputName, output, options.overwrite === true, mode);
+    withStoreLock(storeReal, () => {
+      writeStoreFile(storeReal, outputName, output, options.overwrite === true, mode);
+    });
     relativePath = `./certs/${storeName}/${outputName}`;
   }
 

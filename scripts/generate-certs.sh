@@ -1,5 +1,6 @@
 #!/bin/sh
-set -eu
+set -efu
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -52,9 +53,10 @@ load_env() {
       \'*\') value=${value#\'}; value=${value%\'} ;;
     esac
 
-    if [ -n "${key}" ]; then
-      export "${key}=${value}"
-    fi
+    case "${key}" in
+      ROOT_CA_*|CERT_*|KEY_TYPE|KEY_SIZE|SIGNATURE_DIGEST|FORCE_REGENERATE|EXPORT_P12|P12_PASSWORD)
+      export "${key}=${value}" ;;
+    esac
   done < "${env_file}"
 }
 
@@ -78,6 +80,7 @@ validate_safe_name() {
   value="$2"
   echo "${value}" | grep -Eq '^[a-zA-Z0-9._-]+$' \
     || fail "${label} may only contain letters, numbers, dots, underscores, and hyphens"
+  case "${value}" in .* ) fail "${label} must not start with a dot" ;; esac
 }
 
 append_san_entry() {
@@ -87,6 +90,7 @@ append_san_entry() {
     ip_index=$((ip_index + 1))
     has_san=1
   else
+    case "${entry}" in *[!a-zA-Z0-9.*_-]*) fail "Invalid DNS SAN" ;; esac
     echo "DNS.${dns_index} = ${entry}" >> "${EXT_FILE}"
     dns_index=$((dns_index + 1))
     has_san=1
@@ -193,14 +197,14 @@ generate_private_key() {
 
   if [ "${key_type}" = "rsa" ]; then
     if [ -n "${passphrase}" ]; then
-      openssl genrsa -aes256 -passout pass:"${passphrase}" -out "${output_key}" "${key_size}"
+      printf '%s\n' "${passphrase}" | openssl genrsa 3<&0 -aes256 -passout fd:3 -out "${output_key}" "${key_size}"
     else
       openssl genrsa -out "${output_key}" "${key_size}"
     fi
   else
     curve=$(curve_for_size "${key_size}")
     if [ -n "${passphrase}" ]; then
-      openssl genpkey -algorithm EC -aes256 -pass pass:"${passphrase}" \
+      printf '%s\n' "${passphrase}" | openssl genpkey 3<&0 -algorithm EC -aes256 -pass fd:3 \
         -pkeyopt "ec_paramgen_curve:${curve}" -out "${output_key}"
     else
       openssl genpkey -algorithm EC -pkeyopt "ec_paramgen_curve:${curve}" -out "${output_key}"
@@ -255,12 +259,6 @@ read_cert_key_info() {
   esac
 }
 
-openssl_ca_sign_args() {
-  if [ -n "${ROOT_CA_PASSPHRASE:-}" ]; then
-    printf '%s' "-passin pass:${ROOT_CA_PASSPHRASE}"
-  fi
-}
-
 print_cert_dates() {
   label="$1"
   cert_path="$2"
@@ -309,10 +307,23 @@ ROOT_CA_KEY_TYPE="${ROOT_CA_KEY_TYPE:-}"
 ROOT_CA_KEY_SIZE="${ROOT_CA_KEY_SIZE:-}"
 SIGNATURE_DIGEST="${SIGNATURE_DIGEST:-auto}"
 FORCE_REGENERATE="${FORCE_REGENERATE:-no}"
-EXPORT_P12="${EXPORT_P12:-yes}"
-P12_PASSWORD="${P12_PASSWORD:-changeit}"
+EXPORT_P12="${EXPORT_P12:-no}"
+P12_PASSWORD="${SSL_GEN_P12_PASSWORD:-${P12_PASSWORD:-}}"
 CERT_IP_ADDRESSES="${CERT_IP_ADDRESSES:-}"
-ROOT_CA_PASSPHRASE="${ROOT_CA_PASSPHRASE:-}"
+ROOT_CA_PASSPHRASE="${SSL_GEN_CA_PASSPHRASE:-${ROOT_CA_PASSPHRASE:-}}"
+
+if [ "${SSL_GEN_READ_SECRET_FD:-no}" = yes ]; then
+  IFS= read -r ROOT_CA_PASSPHRASE <&3 || fail "Could not read the signing passphrase"
+  IFS= read -r P12_PASSWORD <&3 || fail "Could not read the PKCS#12 password"
+  exec 3<&-
+fi
+# Keep shell variables available to the password pipes without exporting them.
+ca_secret="${ROOT_CA_PASSPHRASE}"
+p12_secret="${P12_PASSWORD}"
+unset ROOT_CA_PASSPHRASE P12_PASSWORD SSL_GEN_CA_PASSPHRASE SSL_GEN_P12_PASSWORD
+ROOT_CA_PASSPHRASE="${ca_secret}"
+P12_PASSWORD="${p12_secret}"
+unset ca_secret p12_secret
 
 case "${KEY_TYPE}" in
   ec|rsa) ;;
@@ -340,9 +351,12 @@ validate_country "CERT_COUNTRY" "${CERT_COUNTRY}"
 validate_positive_int "ROOT_CA_VALIDITY_DAYS" "${ROOT_CA_VALIDITY_DAYS}"
 validate_positive_int "CERT_VALIDITY_DAYS" "${CERT_VALIDITY_DAYS}"
 
+[ "${CERT_NAME}" != "${ROOT_CA_NAME}" ] || fail "Certificate name must differ from the Root CA name"
+case "${CERT_NAME}" in *-server|*-fullchain) fail "Certificate name uses a reserved bundle suffix" ;; esac
+
 CERTS_DIR="${PROJECT_ROOT}/certs"
 OUTPUT_DIR="${CERTS_DIR}/${ROOT_CA_NAME}"
-mkdir -p "${OUTPUT_DIR}"
+[ ! -L "${CERTS_DIR}" ] && [ ! -L "${OUTPUT_DIR}" ] || fail "Certificate paths must not be symbolic links"
 
 ROOT_CA_KEY="${OUTPUT_DIR}/${ROOT_CA_NAME}.key"
 ROOT_CA_CERT="${OUTPUT_DIR}/${ROOT_CA_NAME}.crt"
@@ -352,6 +366,7 @@ CERT_CSR="${OUTPUT_DIR}/${CERT_NAME}.csr"
 CERT_CRT="${OUTPUT_DIR}/${CERT_NAME}.crt"
 CERT_PEM="${OUTPUT_DIR}/${CERT_NAME}.pem"
 CERT_FULLCHAIN="${OUTPUT_DIR}/${CERT_NAME}-fullchain.pem"
+CERT_SERVER="${OUTPUT_DIR}/${CERT_NAME}-server.pem"
 CERT_P12="${OUTPUT_DIR}/${CERT_NAME}.p12"
 EXT_FILE="${OUTPUT_DIR}/${CERT_NAME}-extensions.cnf"
 
@@ -371,7 +386,49 @@ done
 IFS="${OLD_IFS}"
 [ "${cn_in_san}" -eq 1 ] || fail "CERT_COMMON_NAME (${CERT_COMMON_NAME}) must appear in CERT_DNS_NAMES"
 
-if [ -f "${CERT_CRT}" ] && [ -f "${CERT_KEY}" ]; then
+CSR_INPUT="${SSL_GEN_CSR:-}"
+if [ -n "${CSR_INPUT}" ]; then
+  [ -f "${CSR_INPUT}" ] || fail "CSR file was not found"
+  [ ! -e "${CERT_KEY}" ] || fail "Choose a new certificate name for the externally managed key"
+  if is_truthy "${EXPORT_P12}"; then
+    fail "PKCS#12 export requires a locally generated private key"
+  fi
+fi
+
+if is_truthy "${EXPORT_P12}" && [ -z "${P12_PASSWORD}" ]; then
+  fail "Set a password explicitly to export a PKCS#12 bundle"
+fi
+
+for artifact in "${ROOT_CA_KEY}" "${ROOT_CA_CERT}" "${CA_EXT_FILE}" "${CERT_KEY}" "${CERT_CSR}" "${CERT_CRT}" "${CERT_PEM}" "${CERT_FULLCHAIN}" "${CERT_SERVER}" "${CERT_P12}" "${EXT_FILE}"; do
+  [ ! -L "${artifact}" ] || fail "Certificate artifacts must not be symbolic links"
+done
+
+mkdir -p "${OUTPUT_DIR}"
+lock_dir="${OUTPUT_DIR}/.write-lock"
+mkdir "${lock_dir}" || fail "Certificate store is locked"
+stage=""
+publishing=no
+committed=no
+cleanup() {
+  if [ -n "${stage}" ] && [ -d "${stage}" ]; then
+    if [ "${publishing}" = yes ] && [ "${committed}" = no ]; then
+      while IFS= read -r name; do
+        [ -f "${stage}/publishing/${name}" ] || continue
+        if [ -f "${stage}/old/${name}" ]; then
+          mv -f "${stage}/old/${name}" "${OUTPUT_DIR}/${name}" || return 1
+        elif [ ! -f "${stage}/new/${name}" ]; then
+          rm -f "${OUTPUT_DIR}/${name}" || return 1
+        fi
+      done < "${stage}/files"
+    fi
+    rm -rf "${stage}"
+  fi
+  rmdir "${lock_dir}"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -f "${CERT_CRT}" ]; then
   if is_truthy "${FORCE_REGENERATE}"; then
     echo "FORCE_REGENERATE enabled — overwriting existing certificate '${CERT_NAME}'."
   else
@@ -381,13 +438,56 @@ if [ -f "${CERT_CRT}" ] && [ -f "${CERT_KEY}" ]; then
   fi
 fi
 
-if [ -f "${ROOT_CA_KEY}" ] && [ -f "${ROOT_CA_CERT}" ]; then
-  echo "Found existing Root CA in '${OUTPUT_DIR}'. Reusing it."
-  if [ -n "${ROOT_CA_PASSPHRASE}" ]; then
-    openssl pkey -in "${ROOT_CA_KEY}" -passin pass:"${ROOT_CA_PASSPHRASE}" -noout >/dev/null 2>&1 \
-      || fail "Could not unlock existing Root CA key. Check ROOT_CA_PASSPHRASE."
+stage=$(mktemp -d "${OUTPUT_DIR}/.issuance.XXXXXX")
+mkdir "${stage}/new" "${stage}/old" "${stage}/publishing"
+CERT_KEY="${stage}/new/${CERT_NAME}.key"
+CERT_CSR="${stage}/new/${CERT_NAME}.csr"
+CERT_CRT="${stage}/new/${CERT_NAME}.crt"
+CERT_PEM="${stage}/new/${CERT_NAME}.pem"
+CERT_FULLCHAIN="${stage}/new/${CERT_NAME}-fullchain.pem"
+CERT_SERVER="${stage}/new/${CERT_NAME}-server.pem"
+CERT_P12="${stage}/new/${CERT_NAME}.p12"
+EXT_FILE="${stage}/new/${CERT_NAME}-extensions.cnf"
+
+ISSUER_DIR="${OUTPUT_DIR}/.issuer"
+ISSUER_CERT="${ROOT_CA_CERT}"
+ISSUER_KEY="${ROOT_CA_KEY}"
+USE_INTERMEDIATE=no
+if [ -e "${ISSUER_DIR}" ] || [ -L "${ISSUER_DIR}" ]; then
+  [ -d "${ISSUER_DIR}" ] && [ ! -L "${ISSUER_DIR}" ] || fail "Invalid intermediate directory"
+  ISSUER_CERT="${ISSUER_DIR}/cert.pem"
+  ISSUER_KEY="${ISSUER_DIR}/key.pem"
+  for artifact in "${ISSUER_CERT}" "${ISSUER_KEY}"; do
+    [ -f "${artifact}" ] && [ ! -L "${artifact}" ] || fail "Intermediate requires cert.pem and key.pem"
+  done
+  [ -f "${ROOT_CA_CERT}" ] || fail "The intermediate requires the public Root CA certificate"
+  openssl verify -CAfile "${ROOT_CA_CERT}" "${ISSUER_CERT}" >/dev/null ||
+    fail "Intermediate certificate failed verification"
+  openssl x509 -in "${ISSUER_CERT}" -noout -ext basicConstraints | grep -q 'CA:TRUE' ||
+    fail "Intermediate certificate must be a CA"
+  USE_INTERMEDIATE=yes
+fi
+
+if [ "${USE_INTERMEDIATE}" = yes ] || [ -f "${ROOT_CA_KEY}" ] || [ -f "${ROOT_CA_CERT}" ]; then
+  [ -f "${ISSUER_KEY}" ] && [ -f "${ROOT_CA_CERT}" ] || fail "Existing Root CA is missing its key or certificate"
+  if [ -z "${ROOT_CA_PASSPHRASE}" ] && grep -q ENCRYPTED "${ISSUER_KEY}" && [ -t 0 ]; then
+    printf 'Signing key passphrase: ' >&2
+    stty -echo
+    trap 'stty echo; exit 1' HUP INT TERM
+    IFS= read -r ROOT_CA_PASSPHRASE || ROOT_CA_PASSPHRASE=""
+    stty echo
+    trap 'exit 1' HUP INT TERM
+    printf '\n' >&2
   fi
+  echo "Found existing Root CA in '${OUTPUT_DIR}'. Reusing it."
+  printf '%s\n' "${ROOT_CA_PASSPHRASE}" | openssl pkey 3<&0 -in "${ISSUER_KEY}" -passin fd:3 -noout >/dev/null 2>&1 \
+    || fail "Could not unlock existing Root CA key. Check ROOT_CA_PASSPHRASE."
 else
+  ROOT_CA_KEY="${stage}/new/${ROOT_CA_NAME}.key"
+  ROOT_CA_CERT="${stage}/new/${ROOT_CA_NAME}.crt"
+  CA_EXT_FILE="${stage}/new/${ROOT_CA_NAME}-extensions.cnf"
+  ISSUER_CERT="${ROOT_CA_CERT}"
+  ISSUER_KEY="${ROOT_CA_KEY}"
   echo "Generating new Root CA '${ROOT_CA_NAME}' ($(key_label ca))..."
   passphrase="${ROOT_CA_PASSPHRASE}"
   generate_private_key "${ROOT_CA_KEY}" "ca"
@@ -413,9 +513,9 @@ EOF
   fi
 
   if [ -n "${ROOT_CA_PASSPHRASE}" ]; then
-    openssl req -x509 -new \
+    printf '%s\n' "${ROOT_CA_PASSPHRASE}" | openssl req 3<&0 -x509 -new \
       -key "${ROOT_CA_KEY}" \
-      -passin pass:"${ROOT_CA_PASSPHRASE}" \
+      -passin fd:3 \
       "-${ca_digest}" \
       -days "${ROOT_CA_VALIDITY_DAYS}" \
       -out "${ROOT_CA_CERT}" \
@@ -438,7 +538,7 @@ fi
 # Describe the Root CA that will sign the certificate. For a new Root CA this is the key
 # just created, and for an existing one it is whatever key it already has, so signing
 # with an older P-256 or RSA CA keeps working.
-read_cert_key_info "${ROOT_CA_CERT}"
+read_cert_key_info "${ISSUER_CERT}"
 signing_key_type="${CERT_INFO_TYPE}"
 signing_key_size="${CERT_INFO_SIZE}"
 signing_key_curve="${CERT_INFO_CURVE}"
@@ -489,44 +589,110 @@ if [ -n "${CERT_IP_ADDRESSES}" ]; then
 fi
 [ "${has_san}" -eq 1 ] || fail "At least one SAN entry (DNS or IP) is required in CERT_DNS_NAMES or CERT_IP_ADDRESSES"
 
-echo "Signing with Root CA key: ${signing_key_label}, digest ${cert_digest}."
-echo "Generating certificate '${CERT_NAME}' ($(key_label cert))..."
-passphrase=""
-generate_private_key "${CERT_KEY}" "cert"
+echo "Signing with ${signing_key_label}, digest ${cert_digest}."
+if [ -n "${CSR_INPUT}" ]; then
+  openssl req -in "${CSR_INPUT}" -out "${CERT_CSR}"
+  csr_verification=$(openssl req -in "${CERT_CSR}" -noout -verify 2>&1) ||
+    fail "CSR signature did not verify"
+  case "${csr_verification}" in
+    *"verify OK"*) ;;
+    *) fail "CSR signature did not verify" ;;
+  esac
+  openssl req -in "${CERT_CSR}" -noout -subject
+else
+  echo "Generating certificate '${CERT_NAME}' ($(key_label cert))..."
+  passphrase=""
+  generate_private_key "${CERT_KEY}" "cert"
+  openssl req -new -key "${CERT_KEY}" -out "${CERT_CSR}" -subj "${cert_subject}"
+fi
 
-openssl req -new \
-  -key "${CERT_KEY}" \
-  -out "${CERT_CSR}" \
-  -subj "${cert_subject}"
-
-sign_pass_arg=$(openssl_ca_sign_args)
-# shellcheck disable=SC2086
-openssl x509 -req \
+printf '%s\n' "${ROOT_CA_PASSPHRASE}" | openssl x509 3<&0 -req \
   -in "${CERT_CSR}" \
-  -CA "${ROOT_CA_CERT}" \
-  -CAkey "${ROOT_CA_KEY}" \
-  ${sign_pass_arg} \
-  -CAcreateserial \
+  -CA "${ISSUER_CERT}" \
+  -CAkey "${ISSUER_KEY}" \
+  -passin fd:3 \
+  -set_serial "0x$(openssl rand -hex 16)" \
   -out "${CERT_CRT}" \
   -days "${CERT_VALIDITY_DAYS}" \
   "-${cert_digest}" \
-  -extfile "${EXT_FILE}"
+  -extfile "${EXT_FILE}" \
+  -subj "${cert_subject}"
 
 cp "${CERT_CRT}" "${CERT_PEM}"
-cat "${CERT_CRT}" "${ROOT_CA_CERT}" > "${CERT_FULLCHAIN}"
+cp "${CERT_CRT}" "${CERT_SERVER}"
+if [ "${USE_INTERMEDIATE}" = yes ]; then
+  cat "${ISSUER_CERT}" >> "${CERT_SERVER}"
+fi
+cat "${CERT_SERVER}" "${ROOT_CA_CERT}" > "${CERT_FULLCHAIN}"
 
 if is_truthy "${EXPORT_P12}"; then
-  openssl pkcs12 -export \
+  cp "${ROOT_CA_CERT}" "${stage}/trust-chain.pem"
+  if [ "${USE_INTERMEDIATE}" = yes ]; then
+    cat "${ISSUER_CERT}" "${ROOT_CA_CERT}" > "${stage}/trust-chain.pem"
+  fi
+  printf '%s\n' "${P12_PASSWORD}" | openssl pkcs12 3<&0 -export \
     -out "${CERT_P12}" \
     -inkey "${CERT_KEY}" \
     -in "${CERT_CRT}" \
-    -certfile "${ROOT_CA_CERT}" \
-    -passout pass:"${P12_PASSWORD}"
+    -certfile "${stage}/trust-chain.pem" \
+    -passout fd:3
   chmod 600 "${CERT_P12}"
 fi
 
-openssl verify -CAfile "${ROOT_CA_CERT}" "${CERT_CRT}" >/dev/null \
-  || fail "Generated certificate failed openssl verify"
+set -- -CAfile "${ROOT_CA_CERT}" -purpose sslserver
+if [ "${USE_INTERMEDIATE}" = yes ]; then
+  set -- "$@" -untrusted "${ISSUER_CERT}"
+fi
+openssl verify "$@" "${CERT_CRT}" >/dev/null || fail "Generated certificate failed openssl verify"
+
+openssl x509 -in "${CERT_CRT}" -pubkey -noout > "${stage}/certificate.pub"
+if [ -n "${CSR_INPUT}" ]; then
+  openssl req -in "${CERT_CSR}" -noout -pubkey > "${stage}/key.pub"
+else
+  openssl pkey -in "${CERT_KEY}" -pubout > "${stage}/key.pub"
+fi
+cmp -s "${stage}/certificate.pub" "${stage}/key.pub" || fail "Certificate and public key do not match"
+
+(
+  cd "${stage}/new"
+  # The staged directory contains only files created by this invocation.
+  ls -1
+) > "${stage}/files"
+if ! is_truthy "${EXPORT_P12}" && [ -f "${OUTPUT_DIR}/${CERT_NAME}.p12" ]; then
+  printf '%s\n' "${CERT_NAME}.p12" >> "${stage}/files"
+fi
+publishing=yes
+while IFS= read -r name; do
+  if [ -e "${OUTPUT_DIR}/${name}" ]; then
+    [ -f "${OUTPUT_DIR}/${name}" ] && [ ! -L "${OUTPUT_DIR}/${name}" ] || fail "Invalid artifact destination"
+    ln "${OUTPUT_DIR}/${name}" "${stage}/old/${name}"
+  fi
+  : > "${stage}/publishing/${name}"
+  if [ -f "${stage}/new/${name}" ]; then
+    mv -f "${stage}/new/${name}" "${OUTPUT_DIR}/${name}"
+  else
+    rm -f "${OUTPUT_DIR}/${name}"
+  fi
+done < "${stage}/files"
+committed=yes
+
+if [ "${SSL_GEN_KEEP_PREVIOUS:-no}" = yes ] && [ -f "${stage}/old/${CERT_NAME}.crt" ]; then
+  previous=$(mktemp -d "${OUTPUT_DIR}/.previous.XXXXXX") || previous=""
+  if [ -n "${previous}" ] && rmdir "${previous}" && mv "${stage}/old" "${previous}"; then
+    echo "Previous artifacts: ${previous}"
+  else
+    echo "Previous artifacts: ${stage}/old"
+    stage=""
+  fi
+fi
+
+ROOT_CA_CERT="${OUTPUT_DIR}/${ROOT_CA_NAME}.crt"
+CERT_KEY="${OUTPUT_DIR}/${CERT_NAME}.key"
+CERT_CSR="${OUTPUT_DIR}/${CERT_NAME}.csr"
+CERT_CRT="${OUTPUT_DIR}/${CERT_NAME}.crt"
+CERT_PEM="${OUTPUT_DIR}/${CERT_NAME}.pem"
+CERT_FULLCHAIN="${OUTPUT_DIR}/${CERT_NAME}-fullchain.pem"
+CERT_P12="${OUTPUT_DIR}/${CERT_NAME}.p12"
 
 relative_output="./certs/${ROOT_CA_NAME}"
 relative_root_ca="${relative_output}/${ROOT_CA_NAME}.crt"
@@ -535,13 +701,14 @@ echo ""
 echo "Certificate generation complete."
 echo "Output directory: ${OUTPUT_DIR}"
 echo "  Root CA:     ${ROOT_CA_CERT}"
-echo "  Key:         ${CERT_KEY}"
+if [ -z "${CSR_INPUT}" ]; then echo "  Key:         ${CERT_KEY}"; fi
 echo "  CSR:         ${CERT_CSR}"
 echo "  Cert:        ${CERT_CRT}"
 echo "  PEM:         ${CERT_PEM}"
 echo "  Full chain:  ${CERT_FULLCHAIN}"
+echo "  Server bundle: ${OUTPUT_DIR}/${CERT_NAME}-server.pem"
 if is_truthy "${EXPORT_P12}"; then
-  echo "  PKCS#12:     ${CERT_P12} (password: ${P12_PASSWORD})"
+  echo "  PKCS#12:     ${CERT_P12}"
 fi
 if [ -n "${warnings}" ]; then
   echo ""

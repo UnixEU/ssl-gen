@@ -20,6 +20,8 @@ cp .env.example "${TEST_ENV}"
 sed \
   -e "s/^ROOT_CA_NAME=.*/ROOT_CA_NAME=${TEST_CA_NAME}/" \
   -e "s/^CERT_NAME=.*/CERT_NAME=test-local-cert/" \
+  -e "s/^EXPORT_P12=.*/EXPORT_P12=yes/" \
+  -e "s/^P12_PASSWORD=.*/P12_PASSWORD=test-only-passphrase/" \
   -e "s/^FORCE_REGENERATE=.*/FORCE_REGENERATE=yes/" \
   "${TEST_ENV}" > "${TEST_ENV}.tmp"
 mv "${TEST_ENV}.tmp" "${TEST_ENV}"
@@ -35,6 +37,7 @@ ${TEST_OUTPUT_DIR}/test-local-cert.csr
 ${TEST_OUTPUT_DIR}/test-local-cert.crt
 ${TEST_OUTPUT_DIR}/test-local-cert.pem
 ${TEST_OUTPUT_DIR}/test-local-cert-fullchain.pem
+${TEST_OUTPUT_DIR}/test-local-cert-server.pem
 ${TEST_OUTPUT_DIR}/test-local-cert.p12
 "
 
@@ -134,5 +137,20 @@ if ENV_FILE="${TEST_ENV}.bad" /bin/sh "${PROJECT_ROOT}/scripts/generate-certs.sh
   exit 1
 fi
 rm -f "${TEST_ENV}.bad"
+
+echo "Checking that invalid reissuance preserves the published files..."
+before=$(openssl dgst -sha256 "${TEST_OUTPUT_DIR}/test-local-cert.crt" "${TEST_OUTPUT_DIR}/test-local-cert.key")
+sed -e 's/^FORCE_REGENERATE=.*/FORCE_REGENERATE=yes/' \
+  -e 's/^CERT_IP_ADDRESSES=.*/CERT_IP_ADDRESSES=999.0.0.1/' "${TEST_ENV}" > "${TEST_ENV}.bad"
+if ENV_FILE="${TEST_ENV}.bad" /bin/sh "${PROJECT_ROOT}/scripts/generate-certs.sh" >/dev/null 2>&1; then
+  echo "Expected invalid IP SAN to fail" >&2
+  exit 1
+fi
+[ "${before}" = "$(openssl dgst -sha256 "${TEST_OUTPUT_DIR}/test-local-cert.crt" "${TEST_OUTPUT_DIR}/test-local-cert.key")" ]
+sed "s/^CERT_NAME=.*/CERT_NAME=${TEST_CA_NAME}/" "${TEST_ENV}" > "${TEST_ENV}.bad"
+if ENV_FILE="${TEST_ENV}.bad" /bin/sh "${PROJECT_ROOT}/scripts/generate-certs.sh" >/dev/null 2>&1; then
+  echo "Expected the Root CA name collision to fail" >&2
+  exit 1
+fi
 
 echo "All tests passed."

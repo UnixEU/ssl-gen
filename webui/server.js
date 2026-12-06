@@ -1,9 +1,12 @@
 const fs = require("fs");
+const { randomBytes } = require("node:crypto");
 const https = require("https");
 const path = require("path");
 const express = require("express");
 const {
   ENV_SECTIONS,
+  publicConfig,
+  secretStatus,
   readMergedEnv,
   writeEnvFile,
   validateConfig,
@@ -12,6 +15,8 @@ const {
   discoverStores,
   deleteStore,
   deleteCertificate,
+  getStorePath,
+  withStoreLock,
   buildReuseConfig,
   resolveDownloadArtifact,
 } = require("./lib/certs");
@@ -77,8 +82,9 @@ app.get(
   asyncHandler(async (_req, res) => {
     const { values, defaults } = loadConfig();
     res.json({
-      values,
-      defaults,
+      values: publicConfig(values),
+      defaults: publicConfig(defaults),
+      secretsConfigured: secretStatus(values),
       sections: ENV_SECTIONS,
     });
   }),
@@ -98,7 +104,8 @@ app.put(
 
     writeEnvFile(ENV_PATH, next);
     res.json({
-      values: next,
+      values: publicConfig(next),
+      secretsConfigured: secretStatus(next),
       message: "Configuration saved",
       restartRequired:
         next.WEBUI_PORT !== current.WEBUI_PORT ||
@@ -131,7 +138,7 @@ app.get(
   asyncHandler(async (req, res) => {
     const { values: current } = loadConfig();
     const result = buildReuseConfig(PROJECT_ROOT, req.params.storeName, current);
-    res.json(result);
+    res.json({ ...result, values: publicConfig(result.values) });
   }),
 );
 
@@ -275,6 +282,9 @@ app.post(
 );
 
 function certNameFrom(req) {
+  if (req.params.certName === req.params.storeName) {
+    throw Object.assign(new Error("Use the Root CA action for this name"), { statusCode: 400 });
+  }
   return req.params.certName || null;
 }
 
@@ -306,7 +316,7 @@ app.get(
   "/api/stores/:storeName/certificates/:certName/inspect",
   asyncHandler(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json(inspectMaterial(PROJECT_ROOT, req.params.storeName, certNameFrom(req)));
+    res.json(inspectMaterial(PROJECT_ROOT, req.params.storeName, certNameFrom(req), req.query.hostname ?? ""));
   }),
 );
 
@@ -401,22 +411,19 @@ app.post(
       return;
     }
 
-    writeEnvFile(RUN_ENV_PATH, next);
-
-    // Persist only when the user explicitly opts in. Leaving this off must not
-    // create, rewrite, or delete an existing .env.
-    if (req.body?.save === true) {
-      writeEnvFile(ENV_PATH, next);
-    }
-
     let result;
-
     try {
+      writeEnvFile(RUN_ENV_PATH, publicConfig(next));
+      if (req.body?.save === true) {
+        writeEnvFile(ENV_PATH, next);
+      }
       result = await runScript(GENERATE_SCRIPT, {
         cwd: PROJECT_ROOT,
+        secretInput: `${next.ROOT_CA_PASSPHRASE || ""}\n${next.P12_PASSWORD || ""}\n`,
         env: {
           ...process.env,
           ENV_FILE: RUN_ENV_PATH,
+          SSL_GEN_READ_SECRET_FD: "yes",
         },
       });
     } finally {
@@ -470,6 +477,43 @@ app.use((_req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, "index.html"));
 });
 
+function localSession(handler) {
+  const token = randomBytes(32).toString("base64url");
+  const sessionCookie = `__Host-sslgen=${token}`;
+  return (req, res) => {
+    const host = req.headers.host;
+    if (!/^(?:127\.0\.0\.1|localhost)(?::[0-9]+)?$/.test(host || "")) {
+      res.writeHead(403).end("Use the local SSL Gen address");
+      return;
+    }
+    const pathname = req.url.split("?")[0];
+    const { origin, cookie } = req.headers;
+    if ((origin && origin !== `https://${host}`) ||
+        req.headers["sec-fetch-site"] === "cross-site") {
+      res.writeHead(403).end("Cross-origin requests are forbidden");
+      return;
+    }
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400).end("Invalid request path");
+      return;
+    }
+    const protectedRequest = !["GET", "HEAD"].includes(req.method) ||
+      /\/download\/(?:key|p12)\/?$/i.test(decodedPath);
+    if (protectedRequest && !cookie?.split(/;\s*/).includes(sessionCookie)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "Open the SSL Gen home page to start a local session" }));
+      return;
+    }
+    if (req.method === "GET" && pathname === "/") {
+      res.setHeader("Set-Cookie", sessionCookie + "; Path=/; Secure; HttpOnly; SameSite=Strict");
+    }
+    handler(req, res);
+  };
+}
+
 function start() {
   if (!fs.existsSync(UI_SSL_KEY) || !fs.existsSync(UI_SSL_CERT)) {
     console.error("UI SSL certificate not found. Run scripts/generate-ui-ssl.sh first.");
@@ -482,9 +526,9 @@ function start() {
         key: fs.readFileSync(UI_SSL_KEY),
         cert: fs.readFileSync(UI_SSL_CERT),
       },
-      app,
+      localSession(app),
     )
-    .listen(INTERNAL_PORT, "0.0.0.0", () => {
+    .listen(INTERNAL_PORT, process.env.WEBUI_INTERNAL_BIND || "127.0.0.1", () => {
       const { values: config } = loadConfig();
       console.log(`ssl-gen web UI listening on port ${INTERNAL_PORT}`);
       console.log(`Open ${getWebUiUrl(config)} from the Docker host`);

@@ -178,6 +178,7 @@ const els = {
 const EXPIRY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const ARTIFACTS = [
   ["crt", ".crt"],
+  ["server", "Server bundle"],
   ["fullchain", "Full chain"],
   ["p12", ".p12"],
   ["key", ".key"],
@@ -425,12 +426,16 @@ function renderField(key, prefix) {
     control = `<input id="${id}" name="${key}" type="number" value="${escapeHtml(value)}" />`;
   }
 
+  const clearSecret = meta.type === "password" && prefix.startsWith("config-") &&
+    state.secretsConfigured?.[key] ?
+    `<label><input type="checkbox" name="clear-${key}" /> Remove saved password</label>` : "";
   const help = meta.help ? `<span class="meta-label">${meta.help}</span>` : "";
 
   return `
     <div class="${fieldClass}">
       <label for="${id}">${meta.label}</label>
       ${control}
+      ${clearSecret}
       ${help}
     </div>
   `;
@@ -775,6 +780,12 @@ function readFormValues(form) {
   const formData = new FormData(form);
 
   for (const [key, value] of formData.entries()) {
+    if (key.startsWith("clear-")) continue;
+    if (fieldMeta[key]?.type === "password") {
+      if (formData.has(`clear-${key}`)) values[key] = "";
+      else if (value) values[key] = String(value);
+      continue;
+    }
     values[key] = String(value).trim();
   }
 
@@ -1579,6 +1590,7 @@ async function refreshAll() {
 
   state.config = configPayload.values;
   state.defaults = configPayload.defaults || {};
+  state.secretsConfigured = configPayload.secretsConfigured;
   state.sections = configPayload.sections;
   state.stores = storesPayload.stores;
 
@@ -1615,7 +1627,8 @@ async function handleGenerate(event) {
     els.dashboardLog.textContent = result.output || "Generation completed.";
     state.stores = result.stores || state.stores;
     if (save) {
-      state.config = values;
+      const { ROOT_CA_PASSPHRASE, P12_PASSWORD, ...publicValues } = values;
+      state.config = publicValues;
     }
     renderStats();
     renderStores();
@@ -1705,6 +1718,8 @@ async function handleSaveConfig(event) {
     });
 
     state.config = result.values;
+    state.secretsConfigured = result.secretsConfigured;
+    applyConfigToForms(state.config);
     renderStats();
     renderStores();
     renderTrustGuide();
@@ -1978,7 +1993,7 @@ function openExport(target) {
       </label>
       <label class="toggle">
         <input type="checkbox" id="archive-encrypt" />
-        <span>Encrypt with OpenSSL AES-256</span>
+        <span>Encrypt with AES-256-GCM</span>
       </label>
       <div class="field" id="archive-passphrase-field" hidden>
         <label for="archive-passphrase">Archive passphrase</label>
@@ -2469,6 +2484,8 @@ function renderInspect(info) {
       ${infoRow("Key usage", certificate.keyUsage, true)}
       ${infoRow("Extended key usage", certificate.extendedKeyUsage, true)}
       ${infoRow("Source", certificate.sourceFile)}
+      ${infoRow("Chain verification", info.verification?.valid ? "Passed" : "Failed")}
+      ${infoRow("Trust anchor SHA-256", info.verification?.trustAnchor, true)}
     </dl>
     ${certificate.keyWarning ? `<p class="key-note warning">${escapeHtml(certificate.keyWarning)}</p>` : ""}
     <section>
@@ -2480,7 +2497,24 @@ function renderInspect(info) {
       <pre class="log-output openssl-text">${escapeHtml(certificate.text || "No OpenSSL text is available.")}</pre>
     </details>
   `;
-  els.toolFooter.innerHTML = "";
+  els.toolFooter.innerHTML = info.certName ? `
+    <form id="inspect-hostname-form">
+      <label for="inspect-hostname">Hostname or IP address</label>
+      <input id="inspect-hostname" name="hostname" required />
+      <button class="button button-secondary">Check identity</button>
+      <output id="inspect-hostname-result" aria-live="polite"></output>
+    </form>` : "";
+  document.getElementById("inspect-hostname-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const hostname = new FormData(event.currentTarget).get("hostname").trim();
+    const output = document.getElementById("inspect-hostname-result");
+    try {
+      const result = await api(`/api/stores/${encodeURIComponent(info.storeName)}/certificates/${encodeURIComponent(info.certName)}/inspect?hostname=${encodeURIComponent(hostname)}`);
+      output.textContent = result.verification.hostnameMatches ? "Identity matches" : "Identity does not match";
+    } catch (error) {
+      output.textContent = error.message;
+    }
+  });
 }
 
 function suggestedConvertName(fileName, to, kind) {
@@ -2511,7 +2545,7 @@ function renderConvert(material) {
     <div class="callout">
       Converts one X.509 certificate between PEM and DER, or an unencrypted private key.
       PKCS#12 files and encrypted keys belong under Change password.
-      Saving or downloading a key writes secret key material. This UI is localhost-only and has no login.
+      Saving or downloading a key writes secret key material. A local browser session is required.
     </div>
     <div class="tool-grid">
       <div class="field">
